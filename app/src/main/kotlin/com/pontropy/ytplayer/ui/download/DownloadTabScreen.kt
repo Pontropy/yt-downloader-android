@@ -18,7 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.ImeAction
@@ -202,6 +202,7 @@ fun DownloadTabScreen(
                         value = urlText,
                         onValueChange = onUrlChange,
                         modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.small,
                         label = { Text("Ссылка на YouTube, YT Music или плейлист") },
                         placeholder = { Text("https://youtu.be/... или music.youtube.com/...") },
                         maxLines = 3,
@@ -228,6 +229,7 @@ fun DownloadTabScreen(
                         FilledTonalButton(
                             onClick = onPasteClick,
                             modifier = Modifier.weight(1f),
+                            shape = MaterialTheme.shapes.small,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Icon(
@@ -242,6 +244,7 @@ fun DownloadTabScreen(
                         Button(
                             onClick = onDownloadClick,
                             modifier = Modifier.weight(1.25f),
+                            shape = MaterialTheme.shapes.small,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             enabled = UrlValidator.parseUrls(urlText).isNotEmpty(),
                         ) {
@@ -261,6 +264,7 @@ fun DownloadTabScreen(
                         if (progressState.isActive) {
                             FilledTonalButton(
                                 onClick = onCancelClick,
+                                shape = MaterialTheme.shapes.small,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                 colors = ButtonDefaults.filledTonalButtonColors(
                                     containerColor = MaterialTheme.colorScheme.errorContainer,
@@ -324,7 +328,7 @@ fun DownloadTabScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(8.dp)
-                                    .clip(RoundedCornerShape(4.dp)),
+                                    .clip(CircleShape),
                                 color = extraColors.success,
                             )
                         } else {
@@ -332,7 +336,7 @@ fun DownloadTabScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(8.dp)
-                                    .clip(RoundedCornerShape(4.dp)),
+                                    .clip(CircleShape),
                             )
                         }
                     } else {
@@ -343,7 +347,7 @@ fun DownloadTabScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
+                                .clip(CircleShape),
                             color = extraColors.success,
                         )
                     }
@@ -364,7 +368,7 @@ fun DownloadTabScreen(
 
                         AnimatedVisibility(visible = showLogs) {
                             Surface(
-                                shape = RoundedCornerShape(8.dp),
+                                shape = MaterialTheme.shapes.small,
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
@@ -456,7 +460,7 @@ private fun PreviewCard(previewState: PreviewState) {
                     Box(
                         modifier = Modifier
                             .size(width = 96.dp, height = 64.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(MaterialTheme.shapes.small)
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center,
                     ) {

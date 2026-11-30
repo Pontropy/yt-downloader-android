@@ -19,14 +19,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -113,6 +124,82 @@ sealed interface PlaylistLoadState {
         val entries: List<PlaylistTrackEntry>,
     ) : PlaylistLoadState
     data class Error(val message: String) : PlaylistLoadState
+}
+
+enum class SearchSource(val label: String) {
+    YOUTUBE("YouTube"),
+    YOUTUBE_MUSIC("YT Music"),
+    AUTHORS("Авторы"),
+}
+
+data class SearchResultEntry(
+    val id: String,
+    val url: String,
+    val title: String,
+    val artist: String = "",
+    val durationSeconds: Int = 0,
+    val thumbnailUrl: String? = null,
+    val viewCountText: String = "",
+    val publishedAgo: String = "",
+    val isMusic: Boolean = false,
+)
+
+data class ChannelSearchEntry(
+    val channelId: String,
+    val title: String,
+    val handle: String = "",
+    val subscriberCountText: String = "",
+    val description: String = "",
+    val avatarUrl: String? = null,
+    val bannerUrl: String? = null,
+    val isVerified: Boolean = false,
+)
+
+enum class ChannelVideoSort(val label: String) {
+    LATEST("Новое"),
+    POPULAR("Популярное"),
+}
+
+data class ChannelProfile(
+    val channelId: String,
+    val title: String,
+    val handle: String = "",
+    val subscriberCountText: String = "",
+    val videoCountText: String = "",
+    val description: String = "",
+    val avatarUrl: String? = null,
+    val bannerUrl: String? = null,
+    val isVerified: Boolean = false,
+    val latestVideos: List<SearchResultEntry> = emptyList(),
+    val popularVideos: List<SearchResultEntry> = emptyList(),
+    val popularToken: String? = null,
+    val videosTabParams: String? = null,
+    val isPopularLoading: Boolean = false,
+    val popularError: String? = null,
+)
+
+data class YoutubeSearchPage(
+    val videos: List<SearchResultEntry>,
+    val channels: List<ChannelSearchEntry>,
+)
+
+sealed interface SearchUiState {
+    data object Idle : SearchUiState
+    data class Loading(val query: String, val source: SearchSource) : SearchUiState
+    data class Loaded(
+        val query: String,
+        val source: SearchSource,
+        val results: List<SearchResultEntry>,
+        val channels: List<ChannelSearchEntry> = emptyList(),
+    ) : SearchUiState
+    data class Error(val query: String, val source: SearchSource, val message: String) : SearchUiState
+}
+
+sealed interface ChannelProfileUiState {
+    data object Closed : ChannelProfileUiState
+    data class Loading(val preview: ChannelSearchEntry) : ChannelProfileUiState
+    data class Loaded(val profile: ChannelProfile) : ChannelProfileUiState
+    data class Error(val preview: ChannelSearchEntry, val message: String) : ChannelProfileUiState
 }
 
 data class DownloadProgressState(
@@ -335,6 +422,746 @@ object MetadataJsonParser {
         return plTitle to list
     }
 
+    fun parseSearchResults(
+        rawJson: String,
+        isMusicSource: Boolean,
+    ): List<SearchResultEntry> {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val entriesJson = runCatching { root["entries"]?.jsonArray }.getOrNull() ?: return emptyList()
+
+        return entriesJson.mapNotNull { elem ->
+            val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val ieKey = obj.str("ie_key").orEmpty()
+            if (ieKey.equals("YoutubeTab", ignoreCase = true)) {
+                return@mapNotNull null
+            }
+
+            val id = obj.str("id").orEmpty()
+            val rawUrl = obj.str("webpage_url") ?: obj.str("url") ?: ""
+            if (rawUrl.contains("/browse/", ignoreCase = true) ||
+                rawUrl.contains("/channel/", ignoreCase = true) ||
+                rawUrl.contains("/@", ignoreCase = true)
+            ) {
+                return@mapNotNull null
+            }
+
+            val entryUrl = when {
+                rawUrl.startsWith("http", ignoreCase = true) -> rawUrl
+                id.isNotBlank() && id.length >= 6 -> {
+                    if (isMusicSource) "https://music.youtube.com/watch?v=$id"
+                    else "https://www.youtube.com/watch?v=$id"
+                }
+                else -> return@mapNotNull null
+            }
+
+            val title = obj.str("title")?.trim().orEmpty()
+            if (title.isBlank() ||
+                title == "[Private video]" ||
+                title == "[Deleted video]" ||
+                title == "[Unavailable video]"
+            ) {
+                return@mapNotNull null
+            }
+
+            val artist = (obj.str("uploader")
+                ?: obj.str("channel")
+                ?: obj.str("artist")
+                ?: "").trim()
+            val duration = obj["duration"]?.jsonPrimitive?.floatOrNull?.toInt() ?: 0
+            val thumb = obj.str("thumbnail") ?: runCatching {
+                obj["thumbnails"]?.jsonArray?.lastOrNull()?.jsonObject?.str("url")
+            }.getOrNull() ?: id.takeIf { it.length == 11 }?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
+
+            val viewsRaw = obj["view_count"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            val viewText = formatCompactViews(viewsRaw)
+            val isLive = obj.str("live_status")?.contains("is_live", ignoreCase = true) == true
+            val publishedAgo = RelativeDateFormatter.formatFromRaw(
+                publishedText = obj.str("published_time"),
+                timestampSeconds = obj["timestamp"]?.jsonPrimitive?.longOrNull,
+                uploadDateYyyyMmDd = obj.str("upload_date"),
+                releaseYear = obj["release_year"]?.jsonPrimitive?.intOrNull,
+                isLive = isLive,
+            )
+
+            SearchResultEntry(
+                id = id.ifBlank { entryUrl },
+                url = entryUrl,
+                title = title,
+                artist = artist,
+                durationSeconds = duration,
+                thumbnailUrl = thumb,
+                viewCountText = viewText,
+                publishedAgo = publishedAgo,
+                isMusic = isMusicSource,
+            )
+        }
+    }
+
+    private val initialDataRegex = Regex("""ytInitialData\s*=\s*\{""")
+    private val plainNumericTokenRegex = Regex("""^\d[\d.,]*[KkMmBb]?\s*$""")
+
+    fun parseYoutubeWebSearchHtml(html: String): List<SearchResultEntry> =
+        parseYoutubeWebSearchPayloadHtml(html).videos
+
+    fun parseYoutubeSearchJson(
+        rawJson: String,
+        defaultArtist: String = "",
+        limit: Int = 20,
+    ): List<SearchResultEntry> {
+        val root = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
+        return parseYoutubeSearchPayloadElement(root, defaultArtist = defaultArtist, videoLimit = limit).videos
+    }
+
+    fun parseYoutubeWebSearchPayloadHtml(html: String): YoutubeSearchPage {
+        val jsonBlob = extractInitialDataJson(html) ?: return YoutubeSearchPage(emptyList(), emptyList())
+        return parseYoutubeSearchPayloadJson(jsonBlob)
+    }
+
+    fun parseYoutubeSearchPayloadJson(rawJson: String): YoutubeSearchPage {
+        val root = runCatching { json.parseToJsonElement(rawJson) }.getOrNull()
+            ?: return YoutubeSearchPage(emptyList(), emptyList())
+        return parseYoutubeSearchPayloadElement(root)
+    }
+
+    fun parseChannelBrowseJson(
+        rawJson: String,
+        fallback: ChannelSearchEntry,
+    ): ChannelProfile? {
+        val root = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return null
+        return parseChannelBrowseElement(root, fallback)
+    }
+
+    fun parseChannelBrowseHtml(
+        html: String,
+        fallback: ChannelSearchEntry,
+    ): ChannelProfile? {
+        val jsonBlob = extractInitialDataJson(html) ?: return null
+        return parseChannelBrowseJson(jsonBlob, fallback)
+    }
+
+    private sealed interface YoutubeSearchNode {
+        data class VideoRenderer(val obj: JsonObject) : YoutubeSearchNode
+        data class GridVideoRenderer(val obj: JsonObject) : YoutubeSearchNode
+        data class LockupVideo(val obj: JsonObject) : YoutubeSearchNode
+        data class ChannelRenderer(val obj: JsonObject) : YoutubeSearchNode
+    }
+
+    fun parseYoutubeSearchElement(
+        root: JsonElement,
+        defaultArtist: String = "",
+        limit: Int = 20,
+    ): List<SearchResultEntry> = parseYoutubeSearchPayloadElement(root, defaultArtist, limit).videos
+
+    private fun parseYoutubeSearchPayloadElement(
+        root: JsonElement,
+        defaultArtist: String = "",
+        videoLimit: Int = 20,
+    ): YoutubeSearchPage {
+        val nodes = mutableListOf<YoutubeSearchNode>()
+        collectYoutubeSearchNodes(root, nodes)
+
+        val seenVideoIds = mutableSetOf<String>()
+        val seenChannelIds = mutableSetOf<String>()
+        val videos = mutableListOf<SearchResultEntry>()
+        val channels = mutableListOf<ChannelSearchEntry>()
+
+        for (node in nodes) {
+            when (node) {
+                is YoutubeSearchNode.VideoRenderer -> if (videos.size < videoLimit) {
+                    parseVideoRendererNode(node.obj, seenVideoIds, defaultArtist)?.let { videos.add(it) }
+                }
+                is YoutubeSearchNode.GridVideoRenderer -> if (videos.size < videoLimit) {
+                    parseVideoRendererNode(node.obj, seenVideoIds, defaultArtist)?.let { videos.add(it) }
+                }
+                is YoutubeSearchNode.LockupVideo -> {
+                    val cType = node.obj.str("contentType").orEmpty()
+                    if (cType == "LOCKUP_CONTENT_TYPE_CHANNEL") {
+                        if (channels.size < 20) {
+                            parseLockupChannelNode(node.obj, seenChannelIds)?.let { channels.add(it) }
+                        }
+                    } else if (videos.size < videoLimit) {
+                        parseLockupVideoNode(node.obj, seenVideoIds, defaultArtist)?.let { videos.add(it) }
+                    }
+                }
+                is YoutubeSearchNode.ChannelRenderer -> if (channels.size < 20) {
+                    parseChannelRendererNode(node.obj, seenChannelIds)?.let { channels.add(it) }
+                }
+            }
+        }
+        return YoutubeSearchPage(videos = videos, channels = channels)
+    }
+
+    private fun parseChannelRendererNode(
+        cr: JsonObject,
+        seenIds: MutableSet<String>,
+    ): ChannelSearchEntry? {
+        val id = cr.str("channelId")?.trim().orEmpty()
+        if (id.isBlank()) return null
+
+        val title = extractRunsOrSimpleText(cr["title"]).trim()
+        if (title.isBlank() || !seenIds.add(id)) return null
+
+        val subRaw = extractRunsOrSimpleText(cr["subscriberCountText"]).trim()
+        val vidRaw = extractRunsOrSimpleText(cr["videoCountText"]).trim()
+        val canonicalHandle = cr["navigationEndpoint"]?.jsonObject
+            ?.get("browseEndpoint")?.jsonObject
+            ?.str("canonicalBaseUrl")?.trim()
+            ?.takeIf { it.startsWith("/@") }
+            ?.removePrefix("/")
+            .orEmpty()
+
+        val handle = listOf(subRaw, vidRaw, canonicalHandle)
+            .firstOrNull { it.startsWith("@") }
+            .orEmpty()
+        val subsRaw = listOf(vidRaw, subRaw)
+            .firstOrNull { "subscriber" in it.lowercase(Locale.ROOT) || "подписч" in it.lowercase(Locale.ROOT) }
+            .orEmpty()
+        val subsText = RelativeDateFormatter.formatSubscribersLabel(subsRaw)
+        val description = extractRunsOrSimpleText(cr["descriptionSnippet"]).trim()
+        val avatar = RelativeDateFormatter.normalizeYouTubeImageUrl(
+            runCatching {
+                cr["thumbnail"]?.jsonObject?.get("thumbnails")?.jsonArray
+                    ?.lastOrNull()?.jsonObject?.str("url")
+            }.getOrNull()
+        )
+        val isVerified = cr["ownerBadges"]?.toString()?.contains("VERIFIED", ignoreCase = true) == true
+
+        return ChannelSearchEntry(
+            channelId = id,
+            title = title,
+            handle = handle,
+            subscriberCountText = subsText,
+            description = description,
+            avatarUrl = avatar,
+            isVerified = isVerified,
+        )
+    }
+
+    private fun parseLockupChannelNode(
+        lv: JsonObject,
+        seenIds: MutableSet<String>,
+    ): ChannelSearchEntry? {
+        val id = lv.str("contentId")?.trim().orEmpty()
+        if (id.isBlank()) return null
+
+        val lockupMeta = lv["metadata"]?.jsonObject?.get("lockupMetadataViewModel")?.jsonObject
+            ?: return null
+        val titleObj = lockupMeta["title"]?.jsonObject
+        val title = (titleObj?.str("content") ?: titleObj?.let { extractRunsOrSimpleText(it) })?.trim().orEmpty()
+        if (title.isBlank() || !seenIds.add(id)) return null
+
+        val isVerified = titleObj?.get("attachmentRuns")?.toString()
+            ?.contains("CHECK_CIRCLE", ignoreCase = true) == true
+        val avatar = RelativeDateFormatter.normalizeYouTubeImageUrl(
+            runCatching {
+                lv["contentImage"]?.jsonObject
+                    ?.get("decoratedAvatarViewModel")?.jsonObject
+                    ?.get("avatar")?.jsonObject
+                    ?.get("avatarViewModel")?.jsonObject
+                    ?.get("image")?.jsonObject
+                    ?.get("sources")?.jsonArray
+                    ?.lastOrNull()?.jsonObject?.str("url")
+            }.getOrNull()
+        )
+
+        var handle = ""
+        var subs = ""
+        var desc = ""
+        val rows = lockupMeta["metadata"]?.jsonObject
+            ?.get("contentMetadataViewModel")?.jsonObject
+            ?.get("metadataRows") as? JsonArray
+        rows?.forEach { rowElem ->
+            val rowObj = rowElem as? JsonObject ?: return@forEach
+            val extType = rowObj["lockupContentMetadataRowExtension"]?.jsonObject?.str("contentType")
+            val parts = rowObj["metadataParts"] as? JsonArray ?: return@forEach
+            parts.forEach { pElem ->
+                val text = (pElem as? JsonObject)?.get("text")?.jsonObject?.str("content")?.trim().orEmpty()
+                if (text.isBlank()) return@forEach
+                val low = text.lowercase(Locale.ROOT)
+                when {
+                    extType == "METADATA_ROW_CONTENT_TYPE_DESCRIPTION" -> {
+                        if (desc.isBlank()) desc = text
+                    }
+                    text.startsWith("@") -> {
+                        if (handle.isBlank()) handle = text
+                    }
+                    "subscriber" in low || "подписч" in low -> {
+                        if (subs.isBlank()) subs = RelativeDateFormatter.formatSubscribersLabel(text)
+                    }
+                }
+            }
+        }
+
+        return ChannelSearchEntry(
+            channelId = id,
+            title = title,
+            handle = handle,
+            subscriberCountText = subs,
+            description = desc,
+            avatarUrl = avatar,
+            isVerified = isVerified,
+        )
+    }
+
+    private fun parseChannelBrowseElement(
+        root: JsonElement,
+        fallback: ChannelSearchEntry,
+    ): ChannelProfile {
+        val phVm = findFirstObjectNamed(root, "pageHeaderViewModel")
+        val c4 = if (phVm == null) findFirstObjectNamed(root, "c4TabbedHeaderRenderer") else null
+
+        var title = fallback.title
+        var handle = fallback.handle
+        var subs = fallback.subscriberCountText
+        var videosCount = ""
+        var description = fallback.description
+        var avatarUrl = fallback.avatarUrl
+        var bannerUrl = fallback.bannerUrl
+        var isVerified = fallback.isVerified
+
+        if (phVm != null) {
+            val titleObj = phVm["title"]?.jsonObject?.get("dynamicTextViewModel")?.jsonObject?.get("text")?.jsonObject
+            titleObj?.str("content")?.trim()?.takeIf { it.isNotBlank() }?.let { title = it }
+            if (titleObj?.get("attachmentRuns")?.toString()?.contains("CHECK_CIRCLE", ignoreCase = true) == true) {
+                isVerified = true
+            }
+            val bannerSources = phVm["banner"]?.jsonObject
+                ?.get("imageBannerViewModel")?.jsonObject
+                ?.get("image")?.jsonObject
+                ?.get("sources")?.jsonArray
+            val pickedBanner = bannerSources?.getOrNull(2)?.jsonObject?.str("url")
+                ?: bannerSources?.lastOrNull()?.jsonObject?.str("url")
+            RelativeDateFormatter.normalizeYouTubeImageUrl(pickedBanner)?.let { bannerUrl = it }
+
+            val avatarSources = phVm["image"]?.jsonObject
+                ?.get("decoratedAvatarViewModel")?.jsonObject
+                ?.get("avatar")?.jsonObject
+                ?.get("avatarViewModel")?.jsonObject
+                ?.get("image")?.jsonObject
+                ?.get("sources")?.jsonArray
+            val pickedAvatar = avatarSources?.lastOrNull()?.jsonObject?.str("url")
+            RelativeDateFormatter.normalizeYouTubeImageUrl(pickedAvatar)?.let { avatarUrl = it }
+
+            val rows = phVm["metadata"]?.jsonObject
+                ?.get("contentMetadataViewModel")?.jsonObject
+                ?.get("metadataRows") as? JsonArray
+            rows?.forEach { rElem ->
+                val parts = (rElem as? JsonObject)?.get("metadataParts") as? JsonArray ?: return@forEach
+                parts.forEach { pElem ->
+                    val text = (pElem as? JsonObject)?.get("text")?.jsonObject?.str("content")?.trim().orEmpty()
+                    if (text.isBlank()) return@forEach
+                    val low = text.lowercase(Locale.ROOT)
+                    when {
+                        text.startsWith("@") -> handle = text
+                        "subscriber" in low || "подписч" in low ->
+                            subs = RelativeDateFormatter.formatSubscribersLabel(text)
+                        "video" in low || "видео" in low ->
+                            videosCount = RelativeDateFormatter.formatVideosCountLabel(text)
+                    }
+                }
+            }
+
+            phVm["description"]?.jsonObject
+                ?.get("descriptionPreviewViewModel")?.jsonObject
+                ?.get("description")?.jsonObject
+                ?.str("content")?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { description = it }
+        } else if (c4 != null) {
+            c4.str("title")?.trim()?.takeIf { it.isNotBlank() }?.let { title = it }
+            val h = extractRunsOrSimpleText(c4["channelHandleText"]).trim()
+            if (h.isNotBlank()) handle = h
+            val s = extractRunsOrSimpleText(c4["subscriberCountText"]).trim()
+            if (s.isNotBlank()) subs = RelativeDateFormatter.formatSubscribersLabel(s)
+            val vc = extractRunsOrSimpleText(c4["videosCountText"]).trim()
+            if (vc.isNotBlank()) videosCount = RelativeDateFormatter.formatVideosCountLabel(vc)
+            RelativeDateFormatter.normalizeYouTubeImageUrl(
+                c4["banner"]?.jsonObject?.get("thumbnails")?.jsonArray?.lastOrNull()?.jsonObject?.str("url")
+            )?.let { bannerUrl = it }
+            RelativeDateFormatter.normalizeYouTubeImageUrl(
+                c4["avatar"]?.jsonObject?.get("thumbnails")?.jsonArray?.lastOrNull()?.jsonObject?.str("url")
+            )?.let { avatarUrl = it }
+        }
+
+        val videos = parseYoutubeSearchElement(root, defaultArtist = title, limit = 30)
+        val popularToken = extractPopularContinuationToken(root)
+        val videosTabParams = extractVideosTabParams(root)
+
+        return ChannelProfile(
+            channelId = fallback.channelId,
+            title = title,
+            handle = handle,
+            subscriberCountText = subs,
+            videoCountText = videosCount,
+            description = description,
+            avatarUrl = avatarUrl,
+            bannerUrl = bannerUrl,
+            isVerified = isVerified,
+            latestVideos = videos,
+            popularToken = popularToken,
+            videosTabParams = videosTabParams,
+        )
+    }
+
+    private fun extractPopularContinuationToken(root: JsonElement): String? {
+        val chipViewModels = mutableListOf<JsonObject>()
+        val legacyChips = mutableListOf<JsonObject>()
+        fun collectChips(elem: JsonElement) {
+            when (elem) {
+                is JsonObject -> {
+                    (elem["chipViewModel"] as? JsonObject)?.let { chipViewModels.add(it) }
+                    (elem["chipCloudChipRenderer"] as? JsonObject)?.let { legacyChips.add(it) }
+                    for (v in elem.values) collectChips(v)
+                }
+                is JsonArray -> for (item in elem) collectChips(item)
+                else -> Unit
+            }
+        }
+        collectChips(root)
+
+        val matchedModern = chipViewModels.firstOrNull { chip ->
+            val label = chip.str("text")?.trim().orEmpty()
+            label.equals("Popular", ignoreCase = true) || label.equals("Популярные", ignoreCase = true)
+        } ?: chipViewModels.getOrNull(1)
+        matchedModern?.let { chip ->
+            val token = chip["tapCommand"]?.jsonObject
+                ?.get("innertubeCommand")?.jsonObject
+                ?.get("continuationCommand")?.jsonObject
+                ?.str("token")
+            if (!token.isNullOrBlank()) return token
+        }
+
+        val matchedLegacy = legacyChips.firstOrNull { chip ->
+            val label = extractRunsOrSimpleText(chip["text"]).trim()
+            label.equals("Popular", ignoreCase = true) || label.equals("Популярные", ignoreCase = true)
+        } ?: legacyChips.getOrNull(1)
+        return matchedLegacy?.get("navigationEndpoint")?.jsonObject
+            ?.get("continuationCommand")?.jsonObject
+            ?.str("token")
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractVideosTabParams(root: JsonElement): String? {
+        val tabs = mutableListOf<JsonObject>()
+        fun collectTabs(elem: JsonElement) {
+            when (elem) {
+                is JsonObject -> {
+                    (elem["tabRenderer"] as? JsonObject)?.let { tabs.add(it) }
+                    for (v in elem.values) collectTabs(v)
+                }
+                is JsonArray -> for (item in elem) collectTabs(item)
+                else -> Unit
+            }
+        }
+        collectTabs(root)
+        val vidTab = tabs.firstOrNull { tab ->
+            val t = tab.str("title")?.trim().orEmpty()
+            t.equals("Videos", ignoreCase = true) || t.equals("Видео", ignoreCase = true)
+        } ?: return null
+        return vidTab["endpoint"]?.jsonObject
+            ?.get("browseEndpoint")?.jsonObject
+            ?.str("params")
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun findFirstObjectNamed(root: JsonElement, key: String): JsonObject? {
+        when (root) {
+            is JsonObject -> {
+                (root[key] as? JsonObject)?.let { return it }
+                for (v in root.values) {
+                    findFirstObjectNamed(v, key)?.let { return it }
+                }
+            }
+            is JsonArray -> {
+                for (item in root) {
+                    findFirstObjectNamed(item, key)?.let { return it }
+                }
+            }
+            else -> Unit
+        }
+        return null
+    }
+
+    private fun parseVideoRendererNode(
+        vr: JsonObject,
+        seenIds: MutableSet<String>,
+        defaultArtist: String = "",
+    ): SearchResultEntry? {
+        val id = vr.str("videoId")?.trim().orEmpty()
+        if (id.length != 11) return null
+
+        val title = extractRunsOrSimpleText(vr["title"]).trim()
+        if (title.isBlank() || !seenIds.add(id)) return null
+
+        val artist = extractRunsOrSimpleText(vr["ownerText"])
+            .ifBlank { extractRunsOrSimpleText(vr["longBylineText"]) }
+            .ifBlank { extractRunsOrSimpleText(vr["shortBylineText"]) }
+            .ifBlank { defaultArtist }
+            .trim()
+
+        val lengthRaw = extractRunsOrSimpleText(vr["lengthText"])
+            .ifBlank { extractOverlayLengthText(vr["thumbnailOverlays"]) }
+        val durationSeconds = RelativeDateFormatter.parseDurationText(lengthRaw)
+
+        val rawPub = extractRunsOrSimpleText(vr["publishedTimeText"])
+        val isLive = rawPub.isBlank() && durationSeconds == 0 && (
+            extractRunsOrSimpleText(vr["viewCountText"]).contains("watching", ignoreCase = true) ||
+                vr["badges"]?.toString()?.contains("LIVE", ignoreCase = true) == true ||
+                vr["thumbnailOverlays"]?.toString()?.contains("LIVE", ignoreCase = true) == true
+            )
+        val publishedAgo = RelativeDateFormatter.formatFromRaw(
+            publishedText = rawPub,
+            isLive = isLive,
+        )
+
+        val rawViews = extractRunsOrSimpleText(vr["shortViewCountText"])
+            .ifBlank { extractRunsOrSimpleText(vr["viewCountText"]) }
+        val viewText = RelativeDateFormatter.formatViewCountLabel(rawViews)
+
+        val thumb = RelativeDateFormatter.normalizeYouTubeImageUrl(
+            runCatching {
+                vr["thumbnail"]?.jsonObject?.get("thumbnails")?.jsonArray
+                    ?.lastOrNull()?.jsonObject?.str("url")
+            }.getOrNull()
+        ) ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+
+        return SearchResultEntry(
+            id = id,
+            url = "https://www.youtube.com/watch?v=$id",
+            title = title,
+            artist = artist,
+            durationSeconds = durationSeconds,
+            thumbnailUrl = thumb,
+            viewCountText = viewText,
+            publishedAgo = publishedAgo,
+            isMusic = false,
+        )
+    }
+
+    private fun extractOverlayLengthText(overlaysElem: JsonElement?): String {
+        val arr = overlaysElem as? JsonArray ?: return ""
+        for (item in arr) {
+            val timeObj = (item as? JsonObject)
+                ?.get("thumbnailOverlayTimeStatusRenderer") as? JsonObject ?: continue
+            val text = extractRunsOrSimpleText(timeObj["text"]).trim()
+            if (text.isNotBlank()) return text
+        }
+        return ""
+    }
+
+    private fun parseLockupVideoNode(
+        lv: JsonObject,
+        seenIds: MutableSet<String>,
+        defaultArtist: String = "",
+    ): SearchResultEntry? {
+        val id = lv.str("contentId")?.trim().orEmpty()
+        if (id.length != 11) return null
+
+        val contentType = lv.str("contentType").orEmpty()
+        if (contentType.isNotBlank() && contentType != "LOCKUP_CONTENT_TYPE_VIDEO") {
+            return null
+        }
+        if (contentType.isBlank() &&
+            lv["rendererContext"]?.toString()?.contains("watch?v=", ignoreCase = true) != true
+        ) {
+            return null
+        }
+
+        val lockupMeta = lv["metadata"]?.jsonObject?.get("lockupMetadataViewModel")?.jsonObject
+            ?: return null
+        val title = lockupMeta["title"]?.jsonObject?.str("content")?.trim().orEmpty()
+        if (title.isBlank() || !seenIds.add(id)) return null
+
+        val thumbVm = lv["contentImage"]?.jsonObject?.get("thumbnailViewModel")?.jsonObject
+        val thumb = RelativeDateFormatter.normalizeYouTubeImageUrl(
+            runCatching {
+                thumbVm?.get("image")?.jsonObject?.get("sources")?.jsonArray
+                    ?.lastOrNull()?.jsonObject?.str("url")
+            }.getOrNull()
+        ) ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+
+        var durationSeconds = 0
+        var isLive = false
+        val overlays = thumbVm?.get("overlays") as? JsonArray
+        overlays?.forEach { overlayElem ->
+            val bottom = (overlayElem as? JsonObject)
+                ?.get("thumbnailBottomOverlayViewModel") as? JsonObject ?: return@forEach
+            val badges = bottom["badges"] as? JsonArray ?: return@forEach
+            badges.forEach { badgeElem ->
+                val tb = (badgeElem as? JsonObject)?.get("thumbnailBadgeViewModel") as? JsonObject
+                    ?: return@forEach
+                val badgeText = tb.str("text")?.trim().orEmpty()
+                val badgeStyle = tb.str("badgeStyle").orEmpty()
+                if (badgeText.equals("LIVE", ignoreCase = true) ||
+                    badgeStyle.contains("LIVE", ignoreCase = true)
+                ) {
+                    isLive = true
+                } else if (durationSeconds == 0 && badgeText.isNotBlank()) {
+                    val parsed = RelativeDateFormatter.parseDurationText(badgeText)
+                    if (parsed > 0) durationSeconds = parsed
+                }
+            }
+        }
+
+        var artist = ""
+        var viewText = ""
+        var rawPub = ""
+        val rows = lockupMeta["metadata"]?.jsonObject
+            ?.get("contentMetadataViewModel")?.jsonObject
+            ?.get("metadataRows") as? JsonArray
+
+        rows?.forEach { rowElem ->
+            val rowObj = rowElem as? JsonObject ?: return@forEach
+            if (rowObj["isSpacerRow"]?.jsonPrimitive?.booleanOrNull == true) return@forEach
+            val extType = rowObj["lockupContentMetadataRowExtension"]?.jsonObject?.str("contentType")
+            if (extType == "METADATA_ROW_CONTENT_TYPE_DESCRIPTION") return@forEach
+
+            val parts = rowObj["metadataParts"] as? JsonArray ?: return@forEach
+            parts.forEachIndexed { partIndex, partElem ->
+                val partObj = partElem as? JsonObject ?: return@forEach
+                val textObj = partObj["text"]?.jsonObject
+                val avatarTextObj = partObj["avatarStack"]?.jsonObject
+                    ?.get("avatarStackViewModel")?.jsonObject
+                    ?.get("text")?.jsonObject
+                val textContent = (textObj?.str("content") ?: avatarTextObj?.str("content"))
+                    ?.trim().orEmpty()
+                val a11y = partObj.str("accessibilityLabel")?.trim().orEmpty()
+                val hint = a11y.ifBlank { textContent }
+                if (hint.isBlank()) return@forEach
+                val lowerHint = hint.lowercase(Locale.ROOT)
+                val hasChannelLink = partObj["avatarStack"] != null ||
+                    textObj?.get("commandRuns")?.toString()?.contains("WEB_PAGE_TYPE_CHANNEL") == true
+                val iconName = partObj["leadingIcon"]?.jsonObject?.str("name").orEmpty()
+
+                when {
+                    hasChannelLink -> {
+                        if (artist.isBlank() && textContent.isNotBlank()) artist = textContent
+                    }
+                    "watching" in lowerHint || "смотрят" in lowerHint -> {
+                        isLive = true
+                        if (viewText.isBlank()) {
+                            viewText = RelativeDateFormatter.formatViewCountLabel(textContent.ifBlank { hint })
+                        }
+                    }
+                    iconName == "PLAY_ARROW_OUTLINED" ||
+                        "view" in lowerHint ||
+                        "просмотр" in lowerHint -> {
+                        if (viewText.isBlank()) {
+                            viewText = RelativeDateFormatter.formatViewCountLabel(textContent.ifBlank { hint })
+                        }
+                    }
+                    RelativeDateFormatter.looksLikeRelativeDate(textContent) ||
+                        RelativeDateFormatter.looksLikeRelativeDate(a11y) -> {
+                        if (rawPub.isBlank()) {
+                            rawPub = textContent.ifBlank { a11y }
+                        }
+                    }
+                    artist.isBlank() &&
+                        partIndex == 0 &&
+                        textContent.isNotBlank() &&
+                        !plainNumericTokenRegex.matches(textContent) -> {
+                        artist = textContent
+                    }
+                }
+            }
+        }
+
+        val publishedAgo = RelativeDateFormatter.formatFromRaw(
+            publishedText = rawPub,
+            isLive = isLive,
+        )
+
+        return SearchResultEntry(
+            id = id,
+            url = "https://www.youtube.com/watch?v=$id",
+            title = title,
+            artist = artist.ifBlank { defaultArtist },
+            durationSeconds = durationSeconds,
+            thumbnailUrl = thumb,
+            viewCountText = viewText,
+            publishedAgo = publishedAgo,
+            isMusic = false,
+        )
+    }
+
+    private fun extractInitialDataJson(html: String): String? {
+        val matches = initialDataRegex.findAll(html)
+        for (match in matches) {
+            val jsonStart = match.range.last
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in jsonStart until html.length) {
+                val c = html[i]
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\' && inString) {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = !inString
+                } else if (!inString) {
+                    if (c == '{') depth++
+                    else if (c == '}') {
+                        depth--
+                        if (depth == 0) {
+                            return html.substring(jsonStart, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun collectYoutubeSearchNodes(
+        element: JsonElement,
+        out: MutableList<YoutubeSearchNode>,
+    ) {
+        when (element) {
+            is JsonObject -> {
+                (element["videoRenderer"] as? JsonObject)?.let {
+                    out.add(YoutubeSearchNode.VideoRenderer(it))
+                }
+                (element["gridVideoRenderer"] as? JsonObject)?.let {
+                    out.add(YoutubeSearchNode.GridVideoRenderer(it))
+                }
+                (element["lockupViewModel"] as? JsonObject)?.let {
+                    out.add(YoutubeSearchNode.LockupVideo(it))
+                }
+                (element["channelRenderer"] as? JsonObject)?.let {
+                    out.add(YoutubeSearchNode.ChannelRenderer(it))
+                }
+                for (value in element.values) {
+                    collectYoutubeSearchNodes(value, out)
+                }
+            }
+            is JsonArray -> {
+                for (item in element) {
+                    collectYoutubeSearchNodes(item, out)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun extractRunsOrSimpleText(element: JsonElement?): String {
+        val obj = element as? JsonObject ?: return ""
+        obj.str("simpleText")?.let { return it }
+        val runs = obj["runs"] as? JsonArray ?: return ""
+        return runs.mapNotNull { (it as? JsonObject)?.str("text") }.joinToString("")
+    }
+
+    private fun formatCompactViews(views: Long?): String {
+        if (views == null || views <= 0L) return ""
+        return when {
+            views >= 1_000_000_000L -> String.format(java.util.Locale.US, "%.1fB просмотров", views / 1_000_000_000.0)
+            views >= 1_000_000L -> String.format(java.util.Locale.US, "%.1fM просмотров", views / 1_000_000.0)
+            views >= 1_000L -> "${views / 1_000L}K просмотров"
+            else -> "$views просмотров"
+        }
+    }
+
     private fun JsonObject.str(key: String): String? =
         runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull()
 }
@@ -357,11 +1184,21 @@ class DownloadController(
     private val _playlistState = MutableStateFlow<PlaylistLoadState>(PlaylistLoadState.Idle)
     val playlistState: StateFlow<PlaylistLoadState> = _playlistState.asStateFlow()
 
+    private val _searchState = MutableStateFlow<SearchUiState>(SearchUiState.Idle)
+    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
+    private val _channelProfileState = MutableStateFlow<ChannelProfileUiState>(ChannelProfileUiState.Closed)
+    val channelProfileState: StateFlow<ChannelProfileUiState> = _channelProfileState.asStateFlow()
+
     private var previewJob: Job? = null
     private var playlistJob: Job? = null
+    private var searchJob: Job? = null
+    private var channelJob: Job? = null
+    private var channelPopularJob: Job? = null
     private var dispatcherJob: Job? = null
     private val activeProcessIds = ConcurrentHashMap.newKeySet<String>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
+    private val cachedChannelProfiles = ConcurrentHashMap<String, ChannelProfile>()
     private var batchItemIds: Set<String> = emptySet()
     private var batchFloorPercent: Float = 0f
 
@@ -373,6 +1210,370 @@ class DownloadController(
     fun clearPlaylistState() {
         playlistJob?.cancel()
         _playlistState.value = PlaylistLoadState.Idle
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        _searchState.value = SearchUiState.Idle
+    }
+
+    fun closeChannelProfile() {
+        channelJob?.cancel()
+        channelPopularJob?.cancel()
+        _channelProfileState.value = ChannelProfileUiState.Closed
+    }
+
+    fun openChannelProfile(preview: ChannelSearchEntry) {
+        channelJob?.cancel()
+        channelPopularJob?.cancel()
+
+        val cached = cachedChannelProfiles[preview.channelId]
+        if (cached != null && cached.latestVideos.isNotEmpty()) {
+            _channelProfileState.value = ChannelProfileUiState.Loaded(cached)
+            if (cached.popularVideos.isEmpty() && cached.popularToken != null && !cached.isPopularLoading) {
+                loadChannelPopular(cached.channelId)
+            }
+            return
+        }
+
+        channelJob = appScope.launch {
+            _channelProfileState.value = ChannelProfileUiState.Loading(preview)
+            val result = withContext(Dispatchers.IO) {
+                runCatching { fetchChannelProfile(preview) }
+            }
+            result.onSuccess { profile ->
+                cachedChannelProfiles[profile.channelId] = profile
+                _channelProfileState.value = ChannelProfileUiState.Loaded(profile)
+                if (profile.popularToken != null && profile.popularVideos.isEmpty()) {
+                    loadChannelPopular(profile.channelId)
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _channelProfileState.value = ChannelProfileUiState.Error(
+                    preview = preview,
+                    message = mapFriendlyError(err.message ?: "Не удалось загрузить профиль автора"),
+                )
+            }
+        }
+    }
+
+    fun loadChannelPopular(targetChannelId: String? = null) {
+        val loaded = (_channelProfileState.value as? ChannelProfileUiState.Loaded)?.profile ?: return
+        if (targetChannelId != null && loaded.channelId != targetChannelId) return
+        if (loaded.popularVideos.isNotEmpty() || loaded.isPopularLoading) return
+        val token = loaded.popularToken ?: return
+
+        channelPopularJob?.cancel()
+        channelPopularJob = appScope.launch {
+            _channelProfileState.update { state ->
+                val cur = (state as? ChannelProfileUiState.Loaded)?.profile
+                if (cur?.channelId == loaded.channelId) {
+                    ChannelProfileUiState.Loaded(cur.copy(isPopularLoading = true, popularError = null))
+                } else state
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { fetchChannelPopularVideos(token, loaded.title) }
+            }
+            result.onSuccess { popular ->
+                val updated = ((_channelProfileState.value as? ChannelProfileUiState.Loaded)?.profile ?: loaded)
+                    .takeIf { it.channelId == loaded.channelId } ?: return@onSuccess
+                val finalProfile = updated.copy(
+                    popularVideos = popular,
+                    isPopularLoading = false,
+                    popularError = null,
+                )
+                cachedChannelProfiles[finalProfile.channelId] = finalProfile
+                _channelProfileState.value = ChannelProfileUiState.Loaded(finalProfile)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _channelProfileState.update { state ->
+                    val cur = (state as? ChannelProfileUiState.Loaded)?.profile
+                    if (cur?.channelId == loaded.channelId) {
+                        ChannelProfileUiState.Loaded(
+                            cur.copy(
+                                isPopularLoading = false,
+                                popularError = mapFriendlyError(err.message ?: "Не удалось загрузить популярное"),
+                            )
+                        )
+                    } else state
+                }
+            }
+        }
+    }
+
+    fun searchCatalog(
+        rawQuery: String,
+        source: SearchSource,
+        ensureReady: suspend () -> Boolean,
+    ) {
+        val query = rawQuery.trim()
+        if (query.isBlank()) {
+            clearSearch()
+            return
+        }
+
+        closeChannelProfile()
+        searchJob?.cancel()
+        searchJob = appScope.launch {
+            _searchState.value = SearchUiState.Loading(query, source)
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    when (source) {
+                        SearchSource.AUTHORS -> {
+                            val page = fetchYoutubeSearchPage(
+                                query = query,
+                                innerTubeParams = CHANNEL_SEARCH_PARAMS,
+                                webSp = CHANNEL_SEARCH_SP,
+                            )
+                            val enriched = enrichChannelsWithBanners(page.channels, maxEnrich = 4)
+                            YoutubeSearchPage(videos = emptyList(), channels = enriched)
+                        }
+                        SearchSource.YOUTUBE -> {
+                            val page = fetchYoutubeSearchPage(query = query)
+                            if (page.videos.isNotEmpty() || page.channels.isNotEmpty()) {
+                                val enriched = enrichChannelsWithBanners(page.channels, maxEnrich = 1)
+                                return@runCatching YoutubeSearchPage(videos = page.videos, channels = enriched)
+                            }
+                            if (!ensureReady()) {
+                                error("Движок yt-dlp ещё не готов")
+                            }
+                            val req = YoutubeDLRequest("ytsearch15:$query").apply {
+                                addOption("--flat-playlist")
+                                addOption("--dump-single-json")
+                                addOption("--skip-download")
+                                addOption("--no-warnings")
+                                applyCookiesIfPresent(this)
+                            }
+                            val resp = YoutubeDL.getInstance().execute(req, "search_${UUID.randomUUID()}")
+                            val parsed = MetadataJsonParser.parseSearchResults(
+                                rawJson = resp.out,
+                                isMusicSource = false,
+                            )
+                            YoutubeSearchPage(videos = parsed, channels = emptyList())
+                        }
+                        SearchSource.YOUTUBE_MUSIC -> {
+                            if (!ensureReady()) {
+                                error("Движок yt-dlp ещё не готов")
+                            }
+                            val req = YoutubeDLRequest(
+                                "https://music.youtube.com/search?q=${URLEncoder.encode(query, "UTF-8")}"
+                            ).apply {
+                                addOption("--flat-playlist")
+                                addOption("--playlist-end", "18")
+                                addOption("--dump-single-json")
+                                addOption("--skip-download")
+                                addOption("--no-warnings")
+                                applyCookiesIfPresent(this)
+                            }
+                            val resp = YoutubeDL.getInstance().execute(req, "search_${UUID.randomUUID()}")
+                            val parsed = MetadataJsonParser.parseSearchResults(
+                                rawJson = resp.out,
+                                isMusicSource = true,
+                            )
+                            YoutubeSearchPage(videos = parsed, channels = emptyList())
+                        }
+                    }
+                }
+            }
+            result.onSuccess { page ->
+                if (page.videos.isEmpty() && page.channels.isEmpty()) {
+                    _searchState.value = SearchUiState.Error(query, source, "По запросу ничего не найдено")
+                } else {
+                    _searchState.value = SearchUiState.Loaded(
+                        query = query,
+                        source = source,
+                        results = page.videos,
+                        channels = page.channels,
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _searchState.value = SearchUiState.Error(
+                    query,
+                    source,
+                    mapFriendlyError(err.message ?: "Не удалось выполнить поиск"),
+                )
+            }
+        }
+    }
+
+    private fun fetchYoutubeSearchPage(
+        query: String,
+        innerTubeParams: String? = null,
+        webSp: String? = null,
+    ): YoutubeSearchPage {
+        val innerTubePage = runCatching {
+            val respJson = postInnerTube(
+                endpoint = "search",
+                payload = buildJsonObject {
+                    put("query", query)
+                    if (!innerTubeParams.isNullOrBlank()) put("params", innerTubeParams)
+                },
+            )
+            if (respJson.isBlank()) YoutubeSearchPage(emptyList(), emptyList())
+            else MetadataJsonParser.parseYoutubeSearchPayloadJson(respJson)
+        }.getOrNull()
+        if (innerTubePage != null && (innerTubePage.videos.isNotEmpty() || innerTubePage.channels.isNotEmpty())) {
+            return innerTubePage
+        }
+        return runCatching { fetchYoutubeWebSearchPayload(query, webSp) }
+            .getOrDefault(YoutubeSearchPage(emptyList(), emptyList()))
+    }
+
+    private suspend fun enrichChannelsWithBanners(
+        channels: List<ChannelSearchEntry>,
+        maxEnrich: Int,
+    ): List<ChannelSearchEntry> {
+        if (channels.isEmpty() || maxEnrich <= 0) return channels
+        val toEnrich = channels.take(maxEnrich)
+        val enrichedMap = withTimeoutOrNull(2_800L) {
+            coroutineScope {
+                toEnrich.map { ch ->
+                    async(Dispatchers.IO) {
+                        val profile = cachedChannelProfiles[ch.channelId]
+                            ?: runCatching { fetchChannelProfile(ch) }.getOrNull()?.also {
+                                cachedChannelProfiles[ch.channelId] = it
+                            }
+                        ch.channelId to profile
+                    }
+                }.mapNotNull { def ->
+                    runCatching { def.await() }.getOrNull()
+                }.toMap()
+            }
+        }.orEmpty()
+
+        return channels.map { ch ->
+            val p = enrichedMap[ch.channelId] ?: return@map ch
+            ch.copy(
+                title = p.title.ifBlank { ch.title },
+                handle = p.handle.ifBlank { ch.handle },
+                subscriberCountText = p.subscriberCountText.ifBlank { ch.subscriberCountText },
+                description = p.description.ifBlank { ch.description },
+                avatarUrl = p.avatarUrl ?: ch.avatarUrl,
+                bannerUrl = p.bannerUrl ?: ch.bannerUrl,
+                isVerified = ch.isVerified || p.isVerified,
+            )
+        }
+    }
+
+    private fun fetchChannelProfile(preview: ChannelSearchEntry): ChannelProfile {
+        val primaryJson = runCatching {
+            postInnerTube(
+                endpoint = "browse",
+                payload = buildJsonObject {
+                    put("browseId", preview.channelId)
+                    put("params", DEFAULT_CHANNEL_VIDEOS_PARAMS)
+                },
+            )
+        }.getOrNull().orEmpty()
+
+        var profile = if (primaryJson.isNotBlank()) {
+            MetadataJsonParser.parseChannelBrowseJson(primaryJson, preview)
+        } else null
+
+        if (profile == null || (profile.latestVideos.isEmpty() && profile.videosTabParams != null)) {
+            val altParams = profile?.videosTabParams
+            if (!altParams.isNullOrBlank() && altParams != DEFAULT_CHANNEL_VIDEOS_PARAMS) {
+                val altJson = runCatching {
+                    postInnerTube(
+                        endpoint = "browse",
+                        payload = buildJsonObject {
+                            put("browseId", preview.channelId)
+                            put("params", altParams)
+                        },
+                    )
+                }.getOrNull().orEmpty()
+                if (altJson.isNotBlank()) {
+                    MetadataJsonParser.parseChannelBrowseJson(altJson, preview)?.let { profile = it }
+                }
+            }
+        }
+
+        if (profile == null) {
+            val html = fetchYoutubeHtml("https://www.youtube.com/channel/${preview.channelId}/videos?hl=en")
+            if (html.isNotBlank()) {
+                profile = MetadataJsonParser.parseChannelBrowseHtml(html, preview)
+            }
+        }
+
+        return profile ?: error("Не удалось получить данные канала")
+    }
+
+    private fun fetchChannelPopularVideos(token: String, channelTitle: String): List<SearchResultEntry> {
+        val respJson = postInnerTube(
+            endpoint = "browse",
+            payload = buildJsonObject { put("continuation", token) },
+        )
+        if (respJson.isBlank()) return emptyList()
+        return MetadataJsonParser.parseYoutubeSearchJson(
+            rawJson = respJson,
+            defaultArtist = channelTitle,
+            limit = 30,
+        )
+    }
+
+    private fun postInnerTube(endpoint: String, payload: JsonObject): String {
+        val url = URL("https://www.youtube.com/youtubei/v1/$endpoint?prettyPrint=false")
+        val fullBody = buildJsonObject {
+            putJsonObject("context") {
+                putJsonObject("client") {
+                    put("clientName", "WEB")
+                    put("clientVersion", "2.20261125.00.00")
+                    put("hl", "en")
+                    put("gl", "US")
+                }
+            }
+            payload.forEach { (k, v) -> put(k, v) }
+        }.toString()
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("User-Agent", YOUTUBE_WEB_USER_AGENT)
+            setRequestProperty("Cookie", "SOCS=CAI")
+        }
+        return try {
+            conn.outputStream.use { it.write(fullBody.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) return ""
+            conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchYoutubeWebSearchPayload(query: String, sp: String? = null): YoutubeSearchPage {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val spSuffix = if (!sp.isNullOrBlank()) "&sp=$sp" else ""
+        val html = fetchYoutubeHtml("https://www.youtube.com/results?search_query=$encoded&hl=en$spSuffix")
+        return if (html.isBlank()) YoutubeSearchPage(emptyList(), emptyList())
+        else MetadataJsonParser.parseYoutubeWebSearchPayloadHtml(html)
+    }
+
+    private fun fetchYoutubeHtml(urlString: String): String {
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            setRequestProperty("User-Agent", YOUTUBE_WEB_USER_AGENT)
+            setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            setRequestProperty("Cookie", "SOCS=CAI")
+        }
+        return try {
+            if (conn.responseCode !in 200..299) return ""
+            conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private companion object {
+        const val CHANNEL_SEARCH_PARAMS = "EgIQAg=="
+        const val CHANNEL_SEARCH_SP = "EgIQAg%3D%3D"
+        const val DEFAULT_CHANNEL_VIDEOS_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
+        const val YOUTUBE_WEB_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
     fun fetchPreview(url: String, ensureReady: suspend () -> Boolean) {
@@ -1063,10 +2264,10 @@ class DownloadController(
     }
 
     private fun findSubtitleFile(dir: File): File? {
-        val srts = dir.listFiles()?.filter {
-            it.isFile && it.extension.equals("srt", ignoreCase = true)
+        val subs = dir.listFiles()?.filter {
+            it.isFile && (it.extension.equals("srt", ignoreCase = true) || it.extension.equals("vtt", ignoreCase = true))
         }.orEmpty()
-        return srts.firstOrNull { it.name.contains(".ru.", ignoreCase = true) } ?: srts.firstOrNull()
+        return subs.firstOrNull { it.name.contains(".ru.", ignoreCase = true) } ?: subs.firstOrNull()
     }
 
     private fun updateItemStatus(

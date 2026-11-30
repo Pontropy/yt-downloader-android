@@ -20,7 +20,10 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.pontropy.ytplayer.data.MediaEntry
 import com.pontropy.ytplayer.data.MediaLibraryRepository
+import com.pontropy.ytplayer.data.SubtitleCue
+import com.pontropy.ytplayer.data.SubtitleParser
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,7 +31,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 enum class EqPresetMode(val label: String) {
     NORMAL("Обычный"),
@@ -45,6 +50,13 @@ data class InternalAudioTrack(
     val isSelected: Boolean,
 )
 
+data class EqBandState(
+    val index: Int,
+    val centerFreqHz: Int,
+    val label: String,
+    val levelMb: Int,
+)
+
 data class PlayerUiState(
     val currentEntry: MediaEntry? = null,
     val isPlaying: Boolean = false,
@@ -57,10 +69,15 @@ data class PlayerUiState(
     val hasPrevious: Boolean = false,
     val subtitlesAvailable: Boolean = false,
     val subtitlesEnabled: Boolean = true,
+    val subtitleCues: List<SubtitleCue> = emptyList(),
     val audioTracks: List<InternalAudioTrack> = emptyList(),
     val sleepTimerRemainingMs: Long? = null,
     val sleepAfterTrack: Boolean = false,
     val eqPreset: EqPresetMode = EqPresetMode.NORMAL,
+    val isCustomEq: Boolean = false,
+    val eqBands: List<EqBandState> = emptyList(),
+    val eqBandMinMb: Int = -1500,
+    val eqBandMaxMb: Int = 1500,
     val loudnessGainMb: Int = 0,
 )
 
@@ -74,10 +91,15 @@ class PlayerController(
     private var playlistEntries: MutableList<MediaEntry> = mutableListOf()
     private var positionTickerJob: Job? = null
     private var sleepTickerJob: Job? = null
+    private var subtitleLoadJob: Job? = null
 
     private var eqPreset: EqPresetMode = EqPresetMode.NORMAL
+    private var isCustomEq: Boolean = false
+    private val customBandLevelsMb = mutableMapOf<Int, Int>()
     private var loudnessGainMb: Int = 0
     private var subtitlesEnabled: Boolean = true
+    private var loadedSubtitleEntryId: String? = null
+    private var currentSubtitleCues: List<SubtitleCue> = emptyList()
     private var sleepRemainingMs: Long? = null
     private var sleepAfterTrack: Boolean = false
     private var lastTransitionEntryId: String? = null
@@ -191,11 +213,12 @@ class PlayerController(
             playlistEntries = entries.toMutableList()
             val mediaItems = entries.map { buildMediaItem(it) }
             val startEntry = entries[startIndex]
-            val resumePos = if (startEntry.durationSeconds >= 180 && startEntry.lastPositionMs in 5000L until ((startEntry.durationSeconds * 1000L) - 8000L)) {
+            val resumePos = if (startEntry.durationSeconds >= 60 && startEntry.lastPositionMs in 5000L until ((startEntry.durationSeconds * 1000L) - 8000L)) {
                 startEntry.lastPositionMs
             } else {
                 0L
             }
+            loadSubtitlesForEntry(startEntry)
             controller.setMediaItems(mediaItems, startIndex, resumePos)
             applySubtitleVisibility(controller, subtitlesEnabled)
             controller.prepare()
@@ -219,7 +242,12 @@ class PlayerController(
 
     fun togglePlayPause() {
         val controller = mediaController ?: return
-        if (controller.isPlaying) controller.pause() else controller.play()
+        if (controller.isPlaying) {
+            persistCurrentPosition(controller)
+            controller.pause()
+        } else {
+            controller.play()
+        }
     }
 
     fun seekTo(positionMs: Long) {
@@ -227,6 +255,7 @@ class PlayerController(
         val clamped = positionMs.coerceAtLeast(0L)
         controller.seekTo(clamped)
         _positionMs.value = clamped
+        persistCurrentPosition(controller, clamped)
         syncStateFromPlayer(controller)
     }
 
@@ -236,6 +265,7 @@ class PlayerController(
         val target = (controller.currentPosition + deltaMs).coerceIn(0L, maxDur)
         controller.seekTo(target)
         _positionMs.value = target
+        persistCurrentPosition(controller, target)
         syncStateFromPlayer(controller)
     }
 
@@ -340,10 +370,53 @@ class PlayerController(
 
     fun setEqPreset(preset: EqPresetMode) {
         eqPreset = preset
+        isCustomEq = false
+        customBandLevelsMb.clear()
         applyEqualizerPreset(preset)
         mediaController?.let { syncStateFromPlayer(it) } ?: run {
-            _state.value = _state.value.copy(eqPreset = preset)
+            val (bands, minMb, maxMb) = snapshotEqBands()
+            _state.value = _state.value.copy(
+                eqPreset = preset,
+                isCustomEq = false,
+                eqBands = bands,
+                eqBandMinMb = minMb,
+                eqBandMaxMb = maxMb,
+            )
         }
+    }
+
+    fun setEqBandLevel(bandIndex: Int, levelMb: Int) {
+        isCustomEq = true
+        val eq = equalizer
+        val (minMb, maxMb) = if (eq != null) {
+            runCatching { eq.bandLevelRange[0].toInt() to eq.bandLevelRange[1].toInt() }
+                .getOrDefault(-1500 to 1500)
+        } else {
+            -1500 to 1500
+        }
+        val clamped = levelMb.coerceIn(minMb, maxMb)
+        customBandLevelsMb[bandIndex] = clamped
+        if (eq != null) {
+            runCatching {
+                eq.enabled = true
+                eq.setBandLevel(bandIndex.toShort(), clamped.toShort())
+            }
+        }
+        mediaController?.let { syncStateFromPlayer(it) } ?: run {
+            val (bands, lo, hi) = snapshotEqBands()
+            _state.value = _state.value.copy(
+                isCustomEq = true,
+                eqBands = bands,
+                eqBandMinMb = lo,
+                eqBandMaxMb = hi,
+            )
+        }
+    }
+
+    fun resetEqualizer() {
+        loudnessGainMb = 0
+        applyLoudnessGain(0)
+        setEqPreset(EqPresetMode.NORMAL)
     }
 
     fun setLoudnessGainMb(gainMb: Int) {
@@ -358,12 +431,24 @@ class PlayerController(
         sleepTickerJob?.cancel()
         sleepRemainingMs = null
         sleepAfterTrack = false
+        subtitleLoadJob?.cancel()
+        loadedSubtitleEntryId = null
+        currentSubtitleCues = emptyList()
         _positionMs.value = 0L
         val controller = mediaController ?: return
+        persistCurrentPosition(controller)
         controller.stop()
         controller.clearMediaItems()
         playlistEntries.clear()
-        _state.value = PlayerUiState(eqPreset = eqPreset, loudnessGainMb = loudnessGainMb)
+        val (bands, minMb, maxMb) = snapshotEqBands()
+        _state.value = PlayerUiState(
+            eqPreset = eqPreset,
+            isCustomEq = isCustomEq,
+            eqBands = bands,
+            eqBandMinMb = minMb,
+            eqBandMaxMb = maxMb,
+            loudnessGainMb = loudnessGainMb,
+        )
     }
 
     private fun applySubtitleVisibility(player: Player, enabled: Boolean) {
@@ -386,14 +471,33 @@ class PlayerController(
         boundAudioSessionId = audioSessionId
         runCatching {
             equalizer = Equalizer(0, audioSessionId).apply {
-                enabled = eqPreset != EqPresetMode.NORMAL
+                enabled = isCustomEq || eqPreset != EqPresetMode.NORMAL
             }
-            applyEqualizerPreset(eqPreset)
+            if (isCustomEq && customBandLevelsMb.isNotEmpty()) {
+                applyCustomBandsToEqualizer()
+            } else {
+                applyEqualizerPreset(eqPreset)
+            }
         }
         runCatching {
             loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
                 setTargetGain(loudnessGainMb)
                 enabled = loudnessGainMb > 0
+            }
+        }
+        mediaController?.let { syncStateFromPlayer(it) }
+    }
+
+    private fun applyCustomBandsToEqualizer() {
+        val eq = equalizer ?: return
+        runCatching {
+            eq.enabled = true
+            val bands = eq.numberOfBands.toInt()
+            val minLv = eq.bandLevelRange[0].toInt()
+            val maxLv = eq.bandLevelRange[1].toInt()
+            for (b in 0 until bands) {
+                val target = customBandLevelsMb[b] ?: continue
+                eq.setBandLevel(b.toShort(), target.coerceIn(minLv, maxLv).toShort())
             }
         }
     }
@@ -402,6 +506,10 @@ class PlayerController(
         val eq = equalizer ?: return
         runCatching {
             if (preset == EqPresetMode.NORMAL) {
+                val bands = eq.numberOfBands.toInt()
+                for (b in 0 until bands) {
+                    eq.setBandLevel(b.toShort(), 0)
+                }
                 eq.enabled = false
                 return
             }
@@ -441,6 +549,50 @@ class PlayerController(
         }
     }
 
+    private fun snapshotEqBands(): Triple<List<EqBandState>, Int, Int> {
+        val eq = equalizer ?: return Triple(defaultFallbackEqBands(), -1500, 1500)
+        return runCatching {
+            val count = eq.numberOfBands.toInt()
+            val minLv = eq.bandLevelRange[0].toInt()
+            val maxLv = eq.bandLevelRange[1].toInt()
+            val list = (0 until count).map { idx ->
+                val hz = eq.getCenterFreq(idx.toShort()) / 1000
+                val level = eq.getBandLevel(idx.toShort()).toInt()
+                EqBandState(
+                    index = idx,
+                    centerFreqHz = hz,
+                    label = formatBandFreqLabel(hz),
+                    levelMb = level,
+                )
+            }
+            Triple(list, minLv, maxLv)
+        }.getOrElse {
+            Triple(defaultFallbackEqBands(), -1500, 1500)
+        }
+    }
+
+    private fun defaultFallbackEqBands(): List<EqBandState> {
+        val freqs = listOf(60, 230, 910, 3600, 14000)
+        return freqs.mapIndexed { idx, hz ->
+            EqBandState(
+                index = idx,
+                centerFreqHz = hz,
+                label = formatBandFreqLabel(hz),
+                levelMb = customBandLevelsMb[idx] ?: 0,
+            )
+        }
+    }
+
+    private fun formatBandFreqLabel(hz: Int): String {
+        return if (hz >= 1000) {
+            val khz = hz / 1000.0
+            if (khz % 1.0 == 0.0) "${khz.toInt()} kHz"
+            else String.format(Locale.US, "%.1f kHz", khz)
+        } else {
+            "$hz Hz"
+        }
+    }
+
     private fun applyLoudnessGain(gainMb: Int) {
         val enhancer = loudnessEnhancer ?: return
         runCatching {
@@ -472,16 +624,7 @@ class PlayerController(
                         }
                         persistTickCounter++
                         if (persistTickCounter % 120 == 0) {
-                            val currentEntry = _state.value.currentEntry
-                            val dur = controller.duration
-                            if (currentEntry != null && dur >= 180_000L) {
-                                scope.launch {
-                                    libraryRepository.updatePlaybackPosition(
-                                        currentEntry.id,
-                                        pos,
-                                    )
-                                }
-                            }
+                            persistCurrentPosition(controller, pos)
                         }
                     }
                 }
@@ -490,12 +633,55 @@ class PlayerController(
         }
     }
 
+    private fun persistCurrentPosition(controller: Player, explicitPosMs: Long? = null) {
+        val currentEntry = _state.value.currentEntry ?: return
+        val dur = controller.duration.takeIf { it > 0L } ?: (currentEntry.durationSeconds * 1000L)
+        if (dur < 60_000L) return
+        val pos = (explicitPosMs ?: controller.currentPosition).coerceAtLeast(0L)
+        scope.launch {
+            libraryRepository.updatePlaybackPosition(currentEntry.id, pos)
+        }
+    }
+
+    private fun loadSubtitlesForEntry(entry: MediaEntry?) {
+        if (entry == null) {
+            loadedSubtitleEntryId = null
+            currentSubtitleCues = emptyList()
+            _state.value = _state.value.copy(subtitleCues = emptyList())
+            return
+        }
+        if (loadedSubtitleEntryId == entry.id) return
+        loadedSubtitleEntryId = entry.id
+        subtitleLoadJob?.cancel()
+        val path = entry.subtitlePath
+        if (path.isNullOrBlank()) {
+            currentSubtitleCues = emptyList()
+            _state.value = _state.value.copy(subtitleCues = emptyList())
+            return
+        }
+        subtitleLoadJob = scope.launch {
+            val cues = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = File(path)
+                    if (file.isFile) SubtitleParser.parse(file.readText(Charsets.UTF_8)) else emptyList()
+                }.getOrDefault(emptyList())
+            }
+            if (loadedSubtitleEntryId == entry.id) {
+                currentSubtitleCues = cues
+                _state.value = _state.value.copy(subtitleCues = cues)
+            }
+        }
+    }
+
     private fun syncStateFromPlayer(player: Player) {
         val currentId = player.currentMediaItem?.mediaId
         val entry = playlistEntries.firstOrNull { it.id == currentId }
             ?: playlistEntries.getOrNull(player.currentMediaItemIndex)
+        if (entry?.id != loadedSubtitleEntryId) {
+            loadSubtitlesForEntry(entry)
+        }
 
-        var subsAvailable = entry?.subtitlePath?.let { File(it).exists() } == true
+        var subsAvailable = entry?.subtitlePath?.let { File(it).exists() } == true || currentSubtitleCues.isNotEmpty()
         val audioTracks = mutableListOf<InternalAudioTrack>()
         player.currentTracks.groups.forEachIndexed { gIdx, group ->
             if (group.type == C.TRACK_TYPE_TEXT) {
@@ -522,6 +708,7 @@ class PlayerController(
             }
         }
 
+        val (bands, minMb, maxMb) = snapshotEqBands()
         val pos = player.currentPosition.coerceAtLeast(0L)
         _positionMs.value = pos
         _state.value = PlayerUiState(
@@ -536,10 +723,15 @@ class PlayerController(
             hasPrevious = player.hasPreviousMediaItem(),
             subtitlesAvailable = subsAvailable,
             subtitlesEnabled = subtitlesEnabled,
+            subtitleCues = currentSubtitleCues,
             audioTracks = audioTracks,
             sleepTimerRemainingMs = sleepRemainingMs,
             sleepAfterTrack = sleepAfterTrack,
             eqPreset = eqPreset,
+            isCustomEq = isCustomEq,
+            eqBands = bands,
+            eqBandMinMb = minMb,
+            eqBandMaxMb = maxMb,
             loudnessGainMb = loudnessGainMb,
         )
     }

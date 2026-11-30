@@ -19,11 +19,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.ui.res.stringResource
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -43,10 +47,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.pontropy.ytplayer.data.AppSettings
+import com.pontropy.ytplayer.data.ChannelProfileUiState
 import com.pontropy.ytplayer.data.MediaEntry
 import com.pontropy.ytplayer.data.PendingDownloadSpec
 import com.pontropy.ytplayer.data.PreviewState
@@ -56,6 +62,7 @@ import com.pontropy.ytplayer.ui.download.DownloadTabScreen
 import com.pontropy.ytplayer.ui.library.LibraryTabScreen
 import com.pontropy.ytplayer.ui.player.FullPlayerOverlay
 import com.pontropy.ytplayer.ui.player.MiniPlayerBar
+import com.pontropy.ytplayer.ui.search.SearchTabScreen
 import com.pontropy.ytplayer.ui.settings.SettingsTabScreen
 import com.pontropy.ytplayer.ui.theme.YTPlayerTheme
 import kotlinx.coroutines.delay
@@ -64,6 +71,7 @@ import java.io.File
 
 private enum class AppTab(val title: String, val icon: ImageVector) {
     DOWNLOAD("Загрузка", Icons.Default.Download),
+    SEARCH("Поиск", Icons.Default.Search),
     LIBRARY("Медиатека", Icons.Default.VideoLibrary),
     SETTINGS("Настройки", Icons.Default.Settings),
 }
@@ -149,12 +157,15 @@ class MainActivity : ComponentActivity() {
             val engineState by app.engineInitState.collectAsStateWithLifecycle()
             val previewState by app.downloadController.preview.collectAsStateWithLifecycle()
             val playlistState by app.downloadController.playlistState.collectAsStateWithLifecycle()
+            val searchState by app.downloadController.searchState.collectAsStateWithLifecycle()
+            val channelProfileState by app.downloadController.channelProfileState.collectAsStateWithLifecycle()
             val progressState by app.downloadController.progress.collectAsStateWithLifecycle()
             val queue by app.downloadController.queue.collectAsStateWithLifecycle()
             val libraryEntries by app.libraryRepository.entries.collectAsStateWithLifecycle()
             val userPlaylists by app.libraryRepository.playlists.collectAsStateWithLifecycle()
             val playerState by app.playerController.state.collectAsStateWithLifecycle()
             val playerInstance by app.playerController.playerInstance.collectAsStateWithLifecycle()
+            val updateState by app.updateState.collectAsStateWithLifecycle()
 
             var currentTab by rememberSaveable { mutableStateOf(AppTab.DOWNLOAD) }
             var urlInput by rememberSaveable { mutableStateOf("") }
@@ -198,15 +209,37 @@ class MainActivity : ComponentActivity() {
                         Scaffold(
                             snackbarHost = { SnackbarHost(snackbarHostState) },
                             topBar = {
+                                val appLabel = stringResource(R.string.app_name)
+                                val activeChannelTitle = if (currentTab == AppTab.SEARCH) {
+                                    when (val cp = channelProfileState) {
+                                        is ChannelProfileUiState.Loaded -> cp.profile.title
+                                        is ChannelProfileUiState.Loading -> cp.preview.title
+                                        is ChannelProfileUiState.Error -> cp.preview.title
+                                        ChannelProfileUiState.Closed -> null
+                                    }
+                                } else null
                                 TopAppBar(
+                                    navigationIcon = {
+                                        if (activeChannelTitle != null) {
+                                            IconButton(onClick = { app.downloadController.closeChannelProfile() }) {
+                                                Icon(
+                                                    Icons.AutoMirrored.Filled.ArrowBack,
+                                                    contentDescription = "Назад к поиску",
+                                                )
+                                            }
+                                        }
+                                    },
                                     title = {
                                         Text(
-                                            text = when (currentTab) {
-                                                AppTab.DOWNLOAD -> "YT Downloader"
+                                            text = activeChannelTitle ?: when (currentTab) {
+                                                AppTab.DOWNLOAD -> appLabel
+                                                AppTab.SEARCH -> "Поиск"
                                                 AppTab.LIBRARY -> "Медиатека"
                                                 AppTab.SETTINGS -> "Настройки"
                                             },
                                             fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     },
                                     colors = TopAppBarDefaults.topAppBarColors(
@@ -283,6 +316,55 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
 
+                                AppTab.SEARCH -> {
+                                    SearchTabScreen(
+                                        searchState = searchState,
+                                        channelProfileState = channelProfileState,
+                                        recentQueries = settings.recentSearchQueries,
+                                        customPresets = settings.customSearchPresets,
+                                        onSearch = { q, src ->
+                                            val cleaned = q.trim()
+                                            if (cleaned.isNotBlank()) {
+                                                scope.launch { app.settingsRepository.addRecentSearch(cleaned) }
+                                            }
+                                            app.downloadController.searchCatalog(cleaned, src) {
+                                                app.ensureEngineReady()
+                                            }
+                                        },
+                                        onOpenChannel = { channel ->
+                                            app.downloadController.openChannelProfile(channel)
+                                        },
+                                        onCloseChannel = {
+                                            app.downloadController.closeChannelProfile()
+                                        },
+                                        onLoadPopularVideos = {
+                                            app.downloadController.loadChannelPopular()
+                                        },
+                                        onRemoveRecentQuery = { old ->
+                                            scope.launch { app.settingsRepository.removeRecentSearch(old) }
+                                        },
+                                        onClearRecentQueries = {
+                                            scope.launch { app.settingsRepository.clearRecentSearches() }
+                                        },
+                                        onSaveCustomPresets = { updated ->
+                                            scope.launch { app.settingsRepository.setCustomSearchPresets(updated) }
+                                        },
+                                        onResetCustomPresets = {
+                                            scope.launch { app.settingsRepository.resetCustomSearchPresets() }
+                                        },
+                                        onPickToDownload = { item ->
+                                            app.downloadController.clearPlaylistState()
+                                            app.downloadController.fetchPreview(item.url) { app.ensureEngineReady() }
+                                            pickerUrls = listOf(item.url)
+                                        },
+                                        onCopyToUrlField = { item ->
+                                            urlInput = item.url
+                                            currentTab = AppTab.DOWNLOAD
+                                        },
+                                        modifier = Modifier.padding(innerPadding),
+                                    )
+                                }
+
                                 AppTab.LIBRARY -> {
                                     LibraryTabScreen(
                                         entries = libraryEntries,
@@ -335,6 +417,22 @@ class MainActivity : ComponentActivity() {
                                 AppTab.SETTINGS -> {
                                     SettingsTabScreen(
                                         settings = settings,
+                                        appVersion = BuildConfig.VERSION_NAME,
+                                        isDemoBuild = BuildConfig.IS_DEMO,
+                                        updateState = updateState,
+                                        onCheckAppUpdate = { app.checkForAppUpdates() },
+                                        onDownloadAppUpdate = { rel ->
+                                            app.downloadAppUpdate(rel) { apkFile ->
+                                                runCatching {
+                                                    startActivity(app.appUpdateManager.createInstallIntent(apkFile))
+                                                }
+                                            }
+                                        },
+                                        onInstallAppUpdate = { apkFile ->
+                                            runCatching {
+                                                startActivity(app.appUpdateManager.createInstallIntent(apkFile))
+                                            }
+                                        },
                                         onVideoAudioSelected = { code ->
                                             scope.launch { app.settingsRepository.setVideoAudioCode(code) }
                                         },

@@ -3,8 +3,11 @@ package com.pontropy.ytplayer
 import android.app.Application
 import androidx.core.content.pm.PackageInfoCompat
 import com.pontropy.ytplayer.data.AppSettingsRepository
+import com.pontropy.ytplayer.data.AppUpdateManager
+import com.pontropy.ytplayer.data.AppUpdateUiState
 import com.pontropy.ytplayer.data.DownloadController
 import com.pontropy.ytplayer.data.MediaLibraryRepository
+import com.pontropy.ytplayer.data.ReleaseUpdateInfo
 import com.pontropy.ytplayer.player.PlayerController
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -35,9 +38,14 @@ class YTPlayerApplication : Application() {
         private set
     lateinit var playerController: PlayerController
         private set
+    lateinit var appUpdateManager: AppUpdateManager
+        private set
 
     private val _engineInitState = MutableStateFlow<EngineInitState>(EngineInitState.Initializing)
     val engineInitState: StateFlow<EngineInitState> = _engineInitState.asStateFlow()
+
+    private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
+    val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -50,9 +58,66 @@ class YTPlayerApplication : Application() {
             appScope = appScope,
         )
         playerController = PlayerController(this, appScope, libraryRepository)
+        appUpdateManager = AppUpdateManager(this)
 
         appScope.launch(Dispatchers.IO) {
             initializeEngines()
+        }
+    }
+
+    fun checkForAppUpdates() {
+        if (_updateState.value is AppUpdateUiState.Checking ||
+            _updateState.value is AppUpdateUiState.Downloading
+        ) {
+            return
+        }
+        _updateState.value = AppUpdateUiState.Checking
+        appScope.launch {
+            val res = appUpdateManager.checkLatestRelease(
+                currentVersion = BuildConfig.VERSION_NAME,
+                repoSlug = BuildConfig.GITHUB_REPO,
+            )
+            res.onSuccess { rel ->
+                _updateState.value = if (rel.isNewerThanCurrent) {
+                    AppUpdateUiState.Available(BuildConfig.VERSION_NAME, rel)
+                } else {
+                    AppUpdateUiState.UpToDate(BuildConfig.VERSION_NAME, rel)
+                }
+            }.onFailure { err ->
+                _updateState.value = AppUpdateUiState.Error(
+                    err.message ?: "Не удалось проверить обновления",
+                )
+            }
+        }
+    }
+
+    fun downloadAppUpdate(
+        release: ReleaseUpdateInfo,
+        onReadyToInstall: (File) -> Unit,
+    ) {
+        val url = release.apkUrl
+        if (url.isNullOrBlank()) {
+            _updateState.value = AppUpdateUiState.Error("В этом релизе нет готового APK-файла")
+            return
+        }
+        if (_updateState.value is AppUpdateUiState.Downloading) return
+
+        _updateState.value = AppUpdateUiState.Downloading(release, null)
+        appScope.launch {
+            val res = appUpdateManager.downloadApkToCache(
+                apkUrl = url,
+                fileName = release.apkName ?: "YT-Downloader-${release.tagName}.apk",
+            ) { pct ->
+                _updateState.value = AppUpdateUiState.Downloading(release, pct)
+            }
+            res.onSuccess { apk ->
+                _updateState.value = AppUpdateUiState.ReadyToInstall(apk, release)
+                onReadyToInstall(apk)
+            }.onFailure { err ->
+                _updateState.value = AppUpdateUiState.Error(
+                    err.message ?: "Ошибка скачивания обновления",
+                )
+            }
         }
     }
 

@@ -377,6 +377,7 @@ fun DownloadPickerSheet(
                     PlaylistLoadState.Idle -> {
                         OutlinedButton(
                             onClick = { onLoadPlaylist(urls.first()) },
+                            shape = MaterialTheme.shapes.small,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Icon(Icons.Default.PlaylistPlay, contentDescription = null)
@@ -492,6 +493,7 @@ fun DownloadPickerSheet(
             ) {
                 OutlinedButton(
                     onClick = onDismiss,
+                    shape = MaterialTheme.shapes.small,
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("Отмена")
@@ -543,6 +545,7 @@ fun DownloadPickerSheet(
                         onConfirm(specs)
                     },
                     enabled = !isProbing && chosenPresets.isNotEmpty() && totalTasks > 0,
+                    shape = MaterialTheme.shapes.small,
                     modifier = Modifier.weight(1.6f),
                 ) {
                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))

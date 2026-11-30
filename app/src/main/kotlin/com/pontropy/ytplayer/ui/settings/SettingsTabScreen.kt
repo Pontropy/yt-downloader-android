@@ -24,7 +24,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.InstallMobile
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -32,6 +35,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
@@ -49,16 +53,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pontropy.ytplayer.data.AppSettings
 import com.pontropy.ytplayer.data.AppThemeMode
+import com.pontropy.ytplayer.data.AppUpdateUiState
 import com.pontropy.ytplayer.data.AudioLanguages
+import com.pontropy.ytplayer.data.ReleaseUpdateInfo
+import com.pontropy.ytplayer.ui.formatFileSize
 import kotlinx.coroutines.launch
+import java.io.File
 
 @kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsTabScreen(
     settings: AppSettings,
+    appVersion: String,
+    isDemoBuild: Boolean,
+    updateState: AppUpdateUiState,
+    onCheckAppUpdate: () -> Unit,
+    onDownloadAppUpdate: (ReleaseUpdateInfo) -> Unit,
+    onInstallAppUpdate: (File) -> Unit,
     onVideoAudioSelected: (String) -> Unit,
     onMusicAudioSelected: (String) -> Unit,
     onConcurrencySelected: (Int) -> Unit,
@@ -254,6 +269,7 @@ fun SettingsTabScreen(
                         }
                     },
                     enabled = !isUpdating,
+                    shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     if (isUpdating) {
@@ -274,6 +290,156 @@ fun SettingsTabScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                }
+            }
+        }
+
+        // 6. App Self-Update (GitHub Releases)
+        item {
+            SectionCard(title = "Обновление приложения") {
+                Text(
+                    text = buildString {
+                        append("Текущая версия: v$appVersion")
+                        if (isDemoBuild) append(" (локальная бета demo)")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                when (updateState) {
+                    is AppUpdateUiState.Idle -> {
+                        OutlinedButton(
+                            onClick = onCheckAppUpdate,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Проверить обновления")
+                        }
+                    }
+
+                    is AppUpdateUiState.Checking -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Проверяем последний релиз на GitHub...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+
+                    is AppUpdateUiState.UpToDate -> {
+                        Text(
+                            text = "Установлена актуальная сборка • последний релиз на GitHub: ${updateState.latestRelease.tagName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onCheckAppUpdate,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Проверить снова")
+                        }
+                    }
+
+                    is AppUpdateUiState.Available -> {
+                        val rel = updateState.release
+                        Text(
+                            text = "Доступно обновление: ${rel.releaseName} (${rel.tagName})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        if (rel.apkSizeBytes > 0L) {
+                            Text(
+                                text = "Размер APK: ${formatFileSize(rel.apkSizeBytes)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (rel.notes.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = rel.notes,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = { onDownloadAppUpdate(rel) },
+                            enabled = !rel.apkUrl.isNullOrBlank(),
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Скачать и установить APK")
+                        }
+                    }
+
+                    is AppUpdateUiState.Downloading -> {
+                        Text(
+                            text = "Скачивание ${updateState.release.tagName}: ${updateState.percent ?: 0}%",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        val pct = updateState.percent
+                        if (pct != null) {
+                            LinearProgressIndicator(
+                                progress = { pct / 100f },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+
+                    is AppUpdateUiState.ReadyToInstall -> {
+                        Text(
+                            text = "APK ${updateState.release.tagName} загружен и готов к установке.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = { onInstallAppUpdate(updateState.apkFile) },
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.InstallMobile, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Установить обновление")
+                        }
+                    }
+
+                    is AppUpdateUiState.Error -> {
+                        Text(
+                            text = updateState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onCheckAppUpdate,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Повторить проверку")
+                        }
+                    }
                 }
             }
         }
@@ -298,7 +464,7 @@ private fun FolderPickerRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f),
         )
-        OutlinedButton(onClick = onPick) {
+        OutlinedButton(onClick = onPick, shape = MaterialTheme.shapes.small) {
             Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(4.dp))
             Text("Выбрать")

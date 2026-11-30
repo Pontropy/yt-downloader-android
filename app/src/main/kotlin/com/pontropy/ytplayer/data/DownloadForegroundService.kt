@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.pontropy.ytplayer.MainActivity
+import com.pontropy.ytplayer.R
 import com.pontropy.ytplayer.YTPlayerApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,7 +36,7 @@ class DownloadForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as YTPlayerApplication
-        if (intent?.action == ACTION_CANCEL) {
+        if (intent?.action == actionCancel(this)) {
             app.downloadController.cancelAllActive()
             stopForegroundCompat()
             stopSelf()
@@ -43,7 +44,7 @@ class DownloadForegroundService : Service() {
         }
 
         val initialNotification = buildNotification(
-            title = "YT Downloader: загрузка",
+            title = "${getString(R.string.app_name)}: загрузка",
             content = "Подготовка очереди...",
             progressPercent = null,
         )
@@ -143,7 +144,7 @@ class DownloadForegroundService : Service() {
         )
 
         val cancelIntent = Intent(this, DownloadForegroundService::class.java).apply {
-            action = ACTION_CANCEL
+            action = actionCancel(this@DownloadForegroundService)
         }
         val cancelPending = PendingIntent.getService(
             this,
@@ -174,7 +175,9 @@ class DownloadForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "yt_player_downloads"
         private const val NOTIFICATION_ID = 4102
-        private const val ACTION_CANCEL = "com.pontropy.ytplayer.ACTION_CANCEL_DOWNLOADS"
+
+        private fun actionCancel(context: Context): String =
+            "${context.packageName}.ACTION_CANCEL_DOWNLOADS"
 
         fun ensureStarted(context: Context) {
             runCatching {

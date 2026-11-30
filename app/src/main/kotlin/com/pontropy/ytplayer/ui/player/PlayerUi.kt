@@ -23,9 +23,14 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward10
@@ -50,6 +55,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -61,6 +67,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -82,11 +89,14 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
+import com.pontropy.ytplayer.data.SubtitleCue
+import com.pontropy.ytplayer.data.SubtitleParser
 import com.pontropy.ytplayer.player.EqPresetMode
 import com.pontropy.ytplayer.player.PlayerController
 import com.pontropy.ytplayer.player.PlayerUiState
 import com.pontropy.ytplayer.ui.formatDurationMillis
 import kotlinx.coroutines.flow.StateFlow
+import java.util.Locale
 
 @Composable
 fun MiniPlayerBar(
@@ -130,7 +140,7 @@ fun MiniPlayerBar(
                 Box(
                     modifier = Modifier
                         .size(44.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -204,6 +214,11 @@ fun FullPlayerOverlay(
     var showSleepDialog by remember { mutableStateOf(false) }
     var showEqDialog by remember { mutableStateOf(false) }
     var showAudioTracksDialog by remember { mutableStateOf(false) }
+    var showSyncedLyrics by remember { mutableStateOf(false) }
+
+    LaunchedEffect(entry.id) {
+        showSyncedLyrics = false
+    }
 
     DisposableEffect(isFullscreenLandscape, isInPictureInPicture) {
         if (activity != null && !isInPictureInPicture) {
@@ -337,6 +352,22 @@ fun FullPlayerOverlay(
                             )
                         }
                     }
+                    if (state.subtitleCues.isNotEmpty()) {
+                        IconButton(
+                            onClick = { showSyncedLyrics = !showSyncedLyrics },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Article,
+                                contentDescription = "Текст / таймкоды субтитров",
+                                tint = if (showSyncedLyrics) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { showEqDialog = true },
                         modifier = Modifier.size(36.dp),
@@ -344,7 +375,7 @@ fun FullPlayerOverlay(
                         Icon(
                             Icons.Default.Tune,
                             contentDescription = "Эквалайзер",
-                            tint = if (state.eqPreset != EqPresetMode.NORMAL || state.loudnessGainMb > 0) {
+                            tint = if (state.isCustomEq || state.eqPreset != EqPresetMode.NORMAL || state.loudnessGainMb > 0) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -392,30 +423,42 @@ fun FullPlayerOverlay(
 
             // Artwork or Video Surface
             if (!entry.isAudioOnly) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.Black),
-                ) {
-                    VideoPlayerSurface(
-                        player = playerInstance,
-                        useController = false,
-                        onSurfaceTap = { controller.togglePlayPause() },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    IconButton(
-                        onClick = { isFullscreenLandscape = true },
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(8.dp)
-                            .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .clip(MaterialTheme.shapes.medium)
+                            .background(Color.Black),
                     ) {
-                        Icon(
-                            Icons.Default.Fullscreen,
-                            contentDescription = "На весь экран",
-                            tint = Color.White,
+                        VideoPlayerSurface(
+                            player = playerInstance,
+                            useController = false,
+                            onSurfaceTap = { controller.togglePlayPause() },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        IconButton(
+                            onClick = { isFullscreenLandscape = true },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                                .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                        ) {
+                            Icon(
+                                Icons.Default.Fullscreen,
+                                contentDescription = "На весь экран",
+                                tint = Color.White,
+                            )
+                        }
+                    }
+                    if (showSyncedLyrics && state.subtitleCues.isNotEmpty()) {
+                        SyncedLyricsPanel(
+                            cues = state.subtitleCues,
+                            positionMsFlow = positionMsFlow,
+                            onSeekTo = { controller.seekTo(it) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(132.dp),
                         )
                     }
                 }
@@ -427,27 +470,38 @@ fun FullPlayerOverlay(
                         .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(260.dp)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (!entry.thumbnailUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = entry.thumbnailUrl,
-                                contentDescription = entry.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            Icon(
-                                Icons.Default.MusicNote,
-                                contentDescription = null,
-                                modifier = Modifier.size(96.dp),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                    if (showSyncedLyrics && state.subtitleCues.isNotEmpty()) {
+                        SyncedLyricsPanel(
+                            cues = state.subtitleCues,
+                            positionMsFlow = positionMsFlow,
+                            onSeekTo = { controller.seekTo(it) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(260.dp),
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(260.dp)
+                                .clip(MaterialTheme.shapes.extraLarge)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (!entry.thumbnailUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = entry.thumbnailUrl,
+                                    contentDescription = entry.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Default.MusicNote,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(96.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                         }
                     }
                 }
@@ -624,19 +678,60 @@ fun FullPlayerOverlay(
             onDismissRequest = { showEqDialog = false },
             title = { Text("Звук и эквалайзер") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         EqPresetMode.entries.forEach { preset ->
                             FilterChip(
-                                selected = state.eqPreset == preset,
+                                selected = !state.isCustomEq && state.eqPreset == preset,
                                 onClick = { controller.setEqPreset(preset) },
                                 label = { Text(preset.label) },
                             )
                         }
                     }
+
+                    if (state.eqBands.isNotEmpty()) {
+                        HorizontalDivider()
+                        Text(
+                            text = if (state.isCustomEq) "Полосы частот (Свой профиль)" else "Полосы частот",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val minRange = state.eqBandMinMb.toFloat()
+                        val maxRange = state.eqBandMaxMb.toFloat().coerceAtLeast(minRange + 100f)
+                        state.eqBands.forEach { band ->
+                            val dbText = String.format(Locale.US, "%+.1f дБ", band.levelMb / 100.0f)
+                            Column {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = band.label,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = dbText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                Slider(
+                                    value = band.levelMb.toFloat().coerceIn(minRange, maxRange),
+                                    onValueChange = { controller.setEqBandLevel(band.index, it.toInt()) },
+                                    valueRange = minRange..maxRange,
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
                     Column {
                         Text(
                             text = "Усиление громкости: +${state.loudnessGainMb / 100} дБ",
@@ -648,6 +743,11 @@ fun FullPlayerOverlay(
                             valueRange = 0f..1500f,
                         )
                     }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { controller.resetEqualizer() }) {
+                    Text("Сброс")
                 }
             },
             confirmButton = {
@@ -792,5 +892,77 @@ private fun formatSpeedLabel(speed: Float): String {
         "${rounded.toInt()}.0x"
     } else {
         "${rounded.toString().trimEnd('0').trimEnd('.')}x"
+    }
+}
+
+@Composable
+private fun SyncedLyricsPanel(
+    cues: List<SubtitleCue>,
+    positionMsFlow: StateFlow<Long>,
+    onSeekTo: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val positionMs by positionMsFlow.collectAsStateWithLifecycle()
+    val activeIdx = remember(cues, positionMs) {
+        SubtitleParser.findActiveCueIndex(cues, positionMs)
+    }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(activeIdx) {
+        if (activeIdx in cues.indices) {
+            listState.animateScrollToItem(index = activeIdx)
+        }
+    }
+
+    Surface(
+        modifier = modifier.clip(MaterialTheme.shapes.large),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            itemsIndexed(cues, key = { idx, cue -> "${idx}_${cue.startMs}" }) { idx, cue ->
+                val isActive = idx == activeIdx
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .clickable { onSeekTo(cue.startMs) }
+                        .background(
+                            if (isActive) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            } else {
+                                Color.Transparent
+                            }
+                        )
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        text = formatDurationMillis(cue.startMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isActive) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                    Text(
+                        text = cue.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isActive) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+        }
     }
 }

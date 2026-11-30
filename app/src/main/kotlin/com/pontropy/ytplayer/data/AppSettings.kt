@@ -10,6 +10,16 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+val DEFAULT_CUSTOM_SEARCH_PRESETS: List<String> = listOf(
+    "Музыка",
+    "Подкасты",
+    "Lo-Fi",
+    "Игры",
+    "Новинки",
+)
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "yt_player_settings"
@@ -22,15 +32,19 @@ data class AppSettings(
     val downloadSubtitles: Boolean = false,
     val videoTreeUri: String? = null,
     val musicTreeUri: String? = null,
-    val themeMode: AppThemeMode = AppThemeMode.TOKYO_NIGHT,
+    val themeMode: AppThemeMode = AppThemeMode.NOTHING_OS,
     val exportToPublicDownloads: Boolean = true,
     val hasCookiesFile: Boolean = false,
+    val recentSearchQueries: List<String> = emptyList(),
+    val customSearchPresets: List<String> = DEFAULT_CUSTOM_SEARCH_PRESETS,
 ) {
     fun audioCodeFor(preset: QualityPreset): String =
         if (preset.isAudioOnly) musicAudioCode else videoAudioCode
 }
 
 class AppSettingsRepository(private val context: Context) {
+
+    private val json = Json { ignoreUnknownKeys = true }
 
     private object Keys {
         val LEGACY_AUDIO = stringPreferencesKey("audio_track")
@@ -43,6 +57,8 @@ class AppSettingsRepository(private val context: Context) {
         val THEME = stringPreferencesKey("theme_mode")
         val EXPORT_PUBLIC = booleanPreferencesKey("export_to_public_downloads")
         val HAS_COOKIES_FILE = booleanPreferencesKey("has_cookies_file")
+        val RECENT_SEARCHES = stringPreferencesKey("recent_search_queries")
+        val CUSTOM_SEARCH_PRESETS = stringPreferencesKey("custom_search_presets")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -50,6 +66,18 @@ class AppSettingsRepository(private val context: Context) {
         val videoAudio = AudioLanguages.normalizeCode(prefs[Keys.VIDEO_AUDIO] ?: legacyAudio)
         val musicAudio = AudioLanguages.normalizeCode(prefs[Keys.MUSIC_AUDIO] ?: legacyAudio)
         val conc = (prefs[Keys.MAX_CONCURRENT] ?: 2).coerceIn(1, 3)
+
+        val recentList = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
+            runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
+        } ?: emptyList()
+
+        val customList = if (prefs.contains(Keys.CUSTOM_SEARCH_PRESETS)) {
+            prefs[Keys.CUSTOM_SEARCH_PRESETS]?.let { raw ->
+                runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
+            } ?: emptyList()
+        } else {
+            DEFAULT_CUSTOM_SEARCH_PRESETS
+        }
 
         AppSettings(
             videoAudioCode = videoAudio,
@@ -61,6 +89,8 @@ class AppSettingsRepository(private val context: Context) {
             themeMode = AppThemeMode.fromId(prefs[Keys.THEME]),
             exportToPublicDownloads = prefs[Keys.EXPORT_PUBLIC] ?: true,
             hasCookiesFile = prefs[Keys.HAS_COOKIES_FILE] ?: false,
+            recentSearchQueries = recentList,
+            customSearchPresets = customList,
         )
     }
 
@@ -102,5 +132,48 @@ class AppSettingsRepository(private val context: Context) {
 
     suspend fun setHasCookiesFile(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.HAS_COOKIES_FILE] = enabled }
+    }
+
+    suspend fun addRecentSearch(query: String) {
+        val cleaned = query.trim()
+        if (cleaned.isBlank()) return
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
+                runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
+            } ?: emptyList()
+            val updated = (listOf(cleaned) + current.filterNot {
+                it.equals(cleaned, ignoreCase = true)
+            }).take(10)
+            prefs[Keys.RECENT_SEARCHES] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun removeRecentSearch(query: String) {
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
+                runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
+            } ?: emptyList()
+            val updated = current.filterNot { it == query }
+            prefs[Keys.RECENT_SEARCHES] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun clearRecentSearches() {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.RECENT_SEARCHES] = json.encodeToString(emptyList<String>())
+        }
+    }
+
+    suspend fun setCustomSearchPresets(presets: List<String>) {
+        val cleaned = presets.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_SEARCH_PRESETS] = json.encodeToString(cleaned)
+        }
+    }
+
+    suspend fun resetCustomSearchPresets() {
+        context.settingsDataStore.edit { prefs ->
+            prefs.remove(Keys.CUSTOM_SEARCH_PRESETS)
+        }
     }
 }

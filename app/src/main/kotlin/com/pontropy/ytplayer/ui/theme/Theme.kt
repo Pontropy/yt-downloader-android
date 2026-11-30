@@ -32,21 +32,17 @@ val LocalExtraAppColors = staticCompositionLocalOf {
     )
 }
 
-private val DefaultShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
+private val AppShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(14.dp),
     medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-)
-
-private val NothingShapes = Shapes(
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(14.dp),
     large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(24.dp),
 )
 
 @Composable
 fun YTPlayerTheme(
-    themeMode: AppThemeMode = AppThemeMode.TOKYO_NIGHT,
+    themeMode: AppThemeMode = AppThemeMode.NOTHING_OS,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -108,7 +104,7 @@ fun YTPlayerTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,
-            shapes = if (themeMode == AppThemeMode.NOTHING_OS) NothingShapes else DefaultShapes,
+            shapes = AppShapes,
             content = content,
         )
     }

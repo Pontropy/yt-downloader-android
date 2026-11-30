@@ -4,32 +4,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
 
-// 1. Tokyo Night (Default)
-val TokyoNightColorScheme = darkColorScheme(
-    primary = Color(0xFFBB9AF7),
-    onPrimary = Color(0xFF1A1B26),
-    primaryContainer = Color(0xFF393552),
-    onPrimaryContainer = Color(0xFFE0D7FF),
-    secondary = Color(0xFF7AA2F7),
-    onSecondary = Color(0xFF10182E),
-    secondaryContainer = Color(0xFF283457),
-    onSecondaryContainer = Color(0xFFDCE6FF),
-    tertiary = Color(0xFFFF9E64),
-    onTertiary = Color(0xFF2B1500),
-    background = Color(0xFF1A1B26),
-    onBackground = Color(0xFFC0CAF5),
-    surface = Color(0xFF1A1B26),
-    onSurface = Color(0xFFC0CAF5),
-    surfaceVariant = Color(0xFF24283B),
-    onSurfaceVariant = Color(0xFF9AA5CE),
-    surfaceContainer = Color(0xFF24283B),
-    surfaceContainerHigh = Color(0xFF2F354D),
-    outline = Color(0xFF414868),
-    error = Color(0xFFF7768E),
-    onError = Color(0xFF310010),
-)
-
-// 2. Nothing OS (AMOLED black, crisp white, Nothing Dot Red)
+// 1. Nothing OS (Default - AMOLED black, crisp white, Nothing Dot Red)
 val NothingOsColorScheme = darkColorScheme(
     primary = Color(0xFFD71921),
     onPrimary = Color(0xFFFFFFFF),
@@ -52,6 +27,31 @@ val NothingOsColorScheme = darkColorScheme(
     outline = Color(0xFF3F3F46),
     error = Color(0xFFEF4444),
     onError = Color(0xFFFFFFFF),
+)
+
+// 2. Tokyo Night
+val TokyoNightColorScheme = darkColorScheme(
+    primary = Color(0xFFBB9AF7),
+    onPrimary = Color(0xFF1A1B26),
+    primaryContainer = Color(0xFF393552),
+    onPrimaryContainer = Color(0xFFE0D7FF),
+    secondary = Color(0xFF7AA2F7),
+    onSecondary = Color(0xFF10182E),
+    secondaryContainer = Color(0xFF283457),
+    onSecondaryContainer = Color(0xFFDCE6FF),
+    tertiary = Color(0xFFFF9E64),
+    onTertiary = Color(0xFF2B1500),
+    background = Color(0xFF1A1B26),
+    onBackground = Color(0xFFC0CAF5),
+    surface = Color(0xFF1A1B26),
+    onSurface = Color(0xFFC0CAF5),
+    surfaceVariant = Color(0xFF24283B),
+    onSurfaceVariant = Color(0xFF9AA5CE),
+    surfaceContainer = Color(0xFF24283B),
+    surfaceContainerHigh = Color(0xFF2F354D),
+    outline = Color(0xFF414868),
+    error = Color(0xFFF7768E),
+    onError = Color(0xFF310010),
 )
 
 // 3. Crimson Black (Красно-чёрная)

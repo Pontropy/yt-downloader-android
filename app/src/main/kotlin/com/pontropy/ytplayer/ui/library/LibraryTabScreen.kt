@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
@@ -46,6 +45,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.pontropy.ytplayer.data.MediaEntry
 import com.pontropy.ytplayer.data.UserPlaylist
+import com.pontropy.ytplayer.ui.formatDurationMillis
 import com.pontropy.ytplayer.ui.formatDurationSeconds
 import com.pontropy.ytplayer.ui.formatFileSize
 
@@ -74,6 +75,7 @@ private enum class LibraryFilter(val label: String) {
     ALL("Все"),
     VIDEO("Видео"),
     AUDIO("Музыка"),
+    UNWATCHED("Непросмотренное"),
     FAVORITES("Избранное"),
     PLAYLISTS("Плейлисты"),
 }
@@ -102,6 +104,7 @@ fun LibraryTabScreen(
     modifier: Modifier = Modifier,
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
+    var selectedArtist by rememberSaveable { mutableStateOf<String?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var sortMode by rememberSaveable { mutableStateOf(LibrarySort.NEWEST) }
     var showSortMenu by remember { mutableStateOf(false) }
@@ -115,13 +118,32 @@ fun LibraryTabScreen(
 
     val activePlaylist = playlists.firstOrNull { it.id == activePlaylistId }
 
-    val filtered = remember(entries, selectedFilter, searchQuery, sortMode) {
+    val distinctArtists = remember(entries) {
+        entries.map { it.artist.trim() }
+            .filter { it.isNotBlank() }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .map { it.key }
+    }
+
+    val filtered = remember(entries, selectedFilter, selectedArtist, searchQuery, sortMode) {
         val base = when (selectedFilter) {
             LibraryFilter.ALL -> entries
             LibraryFilter.VIDEO -> entries.filter { !it.isAudioOnly }
             LibraryFilter.AUDIO -> entries.filter { it.isAudioOnly }
+            LibraryFilter.UNWATCHED -> entries.filter {
+                !it.isAudioOnly && (
+                    it.durationSeconds <= 0 ||
+                        it.lastPositionMs < (it.durationSeconds * 1000L * 0.85f).toLong()
+                    )
+            }
             LibraryFilter.FAVORITES -> entries.filter { it.isFavorite }
             LibraryFilter.PLAYLISTS -> emptyList()
+        }.let { list ->
+            val artist = selectedArtist
+            if (artist.isNullOrBlank()) list else list.filter { it.artist.trim().equals(artist, ignoreCase = true) }
         }
         val searched = if (searchQuery.isBlank()) {
             base
@@ -154,6 +176,12 @@ fun LibraryTabScreen(
                     LibraryFilter.ALL -> entries.size
                     LibraryFilter.VIDEO -> entries.count { !it.isAudioOnly }
                     LibraryFilter.AUDIO -> entries.count { it.isAudioOnly }
+                    LibraryFilter.UNWATCHED -> entries.count {
+                        !it.isAudioOnly && (
+                            it.durationSeconds <= 0 ||
+                                it.lastPositionMs < (it.durationSeconds * 1000L * 0.85f).toLong()
+                            )
+                    }
                     LibraryFilter.FAVORITES -> entries.count { it.isFavorite }
                     LibraryFilter.PLAYLISTS -> playlists.size
                 }
@@ -233,7 +261,10 @@ fun LibraryTabScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Button(onClick = { showCreatePlaylistDialog = true }) {
+                    Button(
+                        onClick = { showCreatePlaylistDialog = true },
+                        shape = MaterialTheme.shapes.small,
+                    ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Создать")
@@ -321,6 +352,7 @@ fun LibraryTabScreen(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
                     modifier = Modifier.weight(1f),
+                    shape = MaterialTheme.shapes.small,
                     singleLine = true,
                     placeholder = { Text("Поиск по названию, автору...") },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
@@ -355,6 +387,38 @@ fun LibraryTabScreen(
                                 },
                             )
                         }
+                    }
+                }
+            }
+
+            if (distinctArtists.size >= 2) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item {
+                        FilterChip(
+                            selected = selectedArtist == null,
+                            onClick = { selectedArtist = null },
+                            label = { Text("Все авторы") },
+                        )
+                    }
+                    items(distinctArtists) { artist ->
+                        FilterChip(
+                            selected = selectedArtist == artist,
+                            onClick = {
+                                selectedArtist = if (selectedArtist == artist) null else artist
+                            },
+                            label = {
+                                Text(
+                                    text = artist,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
                     }
                 }
             }
@@ -397,6 +461,7 @@ fun LibraryTabScreen(
                 OutlinedTextField(
                     value = newPlaylistName,
                     onValueChange = { newPlaylistName = it },
+                    shape = MaterialTheme.shapes.small,
                     label = { Text("Название") },
                     singleLine = true,
                 )
@@ -409,6 +474,7 @@ fun LibraryTabScreen(
                         showCreatePlaylistDialog = false
                     },
                     enabled = newPlaylistName.trim().isNotEmpty(),
+                    shape = MaterialTheme.shapes.small,
                 ) {
                     Text("Создать")
                 }
@@ -533,7 +599,7 @@ private fun MediaEntryCard(
             Box(
                 modifier = Modifier
                     .size(width = 80.dp, height = 56.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(MaterialTheme.shapes.small)
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center,
             ) {
@@ -551,61 +617,83 @@ private fun MediaEntryCard(
                         tint = MaterialTheme.colorScheme.primary,
                     )
                 }
-                if (isPlayingCurrent) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Default.Equalizer,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
+                    if (isPlayingCurrent) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Default.Equalizer,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    val totalMs = entry.durationSeconds * 1000L
+                    if (entry.durationSeconds >= 60 && entry.lastPositionMs > 5_000L && totalMs > 0L) {
+                        val frac = (entry.lastPositionMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(3.dp),
                         )
                     }
                 }
-            }
 
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = entry.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                    ) {
-                        Text(
-                            text = entry.extension,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                    val details = buildList {
-                        if (entry.durationSeconds > 0) add(formatDurationSeconds(entry.durationSeconds))
-                        add(formatFileSize(entry.fileSizeBytes))
-                    }.joinToString(" • ")
                     Text(
-                        text = details,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        text = entry.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = entry.extension,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                        val details = buildList {
+                            if (entry.durationSeconds > 0) add(formatDurationSeconds(entry.durationSeconds))
+                            add(formatFileSize(entry.fileSizeBytes))
+                        }.joinToString(" • ")
+                        Text(
+                            text = details,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val totalMsForLabel = entry.durationSeconds * 1000L
+                    if (entry.durationSeconds >= 60 &&
+                        entry.lastPositionMs in 5_000L until (totalMsForLabel - 8_000L)
+                    ) {
+                        Text(
+                            text = "Продолжить с ${formatDurationMillis(entry.lastPositionMs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                        )
+                    }
                 }
-            }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onToggleFavorite, modifier = Modifier.size(34.dp)) {

@@ -23,8 +23,9 @@ android {
     applicationId = "com.pontropy.ytplayer"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "0.1.0-beta"
+    versionCode = 3
+    versionName = "0.2.0"
+    buildConfigField("String", "GITHUB_REPO", "\"Pontropy/yt-downloader-android\"")
   }
 
   signingConfigs {
@@ -47,6 +48,9 @@ android {
   }
 
   buildTypes {
+    debug {
+      buildConfigField("boolean", "IS_DEMO", "false")
+    }
     release {
       isMinifyEnabled = false
       vcsInfo {
@@ -54,6 +58,16 @@ android {
       }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.findByName("release")
+      buildConfigField("boolean", "IS_DEMO", "false")
+    }
+    create("demo") {
+      initWith(getByName("release"))
+      applicationIdSuffix = ".demo"
+      versionNameSuffix = "-demo"
+      isDebuggable = false
+      signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+      matchingFallbacks += listOf("release", "debug")
+      buildConfigField("boolean", "IS_DEMO", "true")
     }
   }
 
@@ -65,7 +79,7 @@ android {
   buildFeatures {
     compose = true
     aidl = false
-    buildConfig = false
+    buildConfig = true
     shaders = false
   }
 

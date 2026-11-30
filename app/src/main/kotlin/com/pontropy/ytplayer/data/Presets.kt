@@ -191,8 +191,8 @@ enum class AppThemeMode(
     val label: String,
     val isDark: Boolean,
 ) {
-    TOKYO_NIGHT("tokyo-night", "Tokyo Night", true),
     NOTHING_OS("nothing-os", "Nothing OS", true),
+    TOKYO_NIGHT("tokyo-night", "Tokyo Night", true),
     CRIMSON_BLACK("crimson-black", "Красно-чёрная", true),
     MATERIAL_3_DARK("material-3", "Material Design 3 (Dark)", true),
     MATERIAL_3_DYNAMIC("material-you", "Material You (Динамическая)", true),
@@ -201,7 +201,7 @@ enum class AppThemeMode(
 
     companion object {
         fun fromId(id: String?): AppThemeMode =
-            entries.firstOrNull { it.id == id } ?: TOKYO_NIGHT
+            entries.firstOrNull { it.id == id } ?: NOTHING_OS
     }
 }
 
