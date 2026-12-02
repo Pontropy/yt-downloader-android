@@ -60,6 +60,7 @@ import com.pontropy.ytplayer.data.AppThemeMode
 import com.pontropy.ytplayer.data.AppUpdateUiState
 import com.pontropy.ytplayer.data.AudioLanguages
 import com.pontropy.ytplayer.data.ReleaseUpdateInfo
+import com.pontropy.ytplayer.data.SubscriptionCheckSummary
 import com.pontropy.ytplayer.ui.formatFileSize
 import kotlinx.coroutines.launch
 import java.io.File
@@ -71,6 +72,7 @@ fun SettingsTabScreen(
     appVersion: String,
     isDemoBuild: Boolean,
     updateState: AppUpdateUiState,
+    isCheckingSubscriptions: Boolean,
     onCheckAppUpdate: () -> Unit,
     onDownloadAppUpdate: (ReleaseUpdateInfo) -> Unit,
     onInstallAppUpdate: (File) -> Unit,
@@ -78,6 +80,12 @@ fun SettingsTabScreen(
     onMusicAudioSelected: (String) -> Unit,
     onConcurrencySelected: (Int) -> Unit,
     onSubtitlesToggle: (Boolean) -> Unit,
+    onSponsorBlockToggle: (Boolean) -> Unit,
+    onAutoCheckSubsToggle: (Boolean) -> Unit,
+    onAutoCheckIntervalSelected: (Int) -> Unit,
+    onAutoCheckWifiToggle: (Boolean) -> Unit,
+    onAutoDownloadSubsToggle: (Boolean) -> Unit,
+    onCheckSubscriptionsNow: suspend () -> Result<SubscriptionCheckSummary>,
     onPickVideoFolder: () -> Unit,
     onResetVideoFolder: () -> Unit,
     onPickMusicFolder: () -> Unit,
@@ -92,6 +100,7 @@ fun SettingsTabScreen(
     val scope = rememberCoroutineScope()
     var isUpdating by remember { mutableStateOf(false) }
     var updateMessage by remember { mutableStateOf<String?>(null) }
+    var subCheckMessage by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -195,6 +204,163 @@ fun SettingsTabScreen(
                             label = { Text("$count поток${if (count > 1) "а" else ""}") },
                         )
                     }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "SponsorBlock: вырезать рекламу",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            text = "Автоудаление рекламных интеграций через yt-dlp при скачивании",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = settings.sponsorBlockEnabled,
+                        onCheckedChange = onSponsorBlockToggle,
+                    )
+                }
+            }
+        }
+
+        // 3.5 Scheduled Subscription Sync (WorkManager)
+        item {
+            SectionCard(title = "Подписки и расписание") {
+                Text(
+                    text = "Отслеживаемых каналов: ${settings.subscribedChannels.size}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Проверять новые видео по расписанию",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            text = "Фоновая проверка через WorkManager и уведомления о новинках",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = settings.autoCheckSubscriptions,
+                        onCheckedChange = onAutoCheckSubsToggle,
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Интервал проверки",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(12, 24).forEach { hours ->
+                        FilterChip(
+                            selected = settings.autoCheckIntervalHours == hours,
+                            onClick = { onAutoCheckIntervalSelected(hours) },
+                            label = { Text("Раз в $hours ч") },
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Проверять только по Wi-Fi", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = settings.autoCheckWifiOnly,
+                        onCheckedChange = onAutoCheckWifiToggle,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Автоскачивание свежих выпусков",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "Автоматически ставить новые ролики подписок в очередь (1080p)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = settings.autoDownloadSubscriptions,
+                        onCheckedChange = onAutoDownloadSubsToggle,
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        if (!isCheckingSubscriptions) {
+                            subCheckMessage = null
+                            scope.launch {
+                                val res = onCheckSubscriptionsNow()
+                                subCheckMessage = res.fold(
+                                    onSuccess = { s ->
+                                        when {
+                                            s.checkedChannels == 0 -> "Нет подписок — подпишитесь на автора в «Поиске»"
+                                            s.newVideosCount == 0 -> "Проверено каналов: ${s.checkedChannels} • новых видео нет"
+                                            else -> "Найдено новинок: ${s.newVideosCount} (${s.channelNames.joinToString(", ")})"
+                                        }
+                                    },
+                                    onFailure = { "Ошибка проверки: ${it.message}" },
+                                )
+                            }
+                        }
+                    },
+                    enabled = !isCheckingSubscriptions,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (isCheckingSubscriptions) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Проверяем подписки...")
+                    } else {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Проверить подписки сейчас")
+                    }
+                }
+
+                subCheckMessage?.let { msg ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
             }
         }

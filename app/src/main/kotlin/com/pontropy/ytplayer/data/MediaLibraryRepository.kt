@@ -39,9 +39,17 @@ data class MediaEntry(
     val isFavorite: Boolean = false,
     val lastPositionMs: Long = 0L,
     val presetId: String = "",
+    val streamUrl: String? = null,
+    val audioStreamUrl: String? = null,
+    val streamUserAgent: String? = null,
+    val isRemoteStream: Boolean = false,
 ) {
     val extension: String
-        get() = File(fileName).extension.uppercase()
+        get() = if (isRemoteStream) {
+            if (isAudioOnly) "STREAM" else "ONLINE"
+        } else {
+            File(fileName).extension.uppercase()
+        }
 }
 
 @Serializable

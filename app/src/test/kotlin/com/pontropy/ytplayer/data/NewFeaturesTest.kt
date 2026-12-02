@@ -554,5 +554,152 @@ class NewFeaturesTest {
         assertTrue(VersionComparator.isRemoteNewer("0.1.0-beta", "v0.2.0"))
         assertTrue(VersionComparator.isRemoteNewer("0.1.1-beta", "v0.2.0"))
         assertFalse(VersionComparator.isRemoteNewer("0.2.0", "v0.2.0"))
+        assertTrue(VersionComparator.isRemoteNewer("0.2.0", "v0.3.0"))
+        assertFalse(VersionComparator.isRemoteNewer("0.3.0", "v0.3.0"))
+    }
+
+    @Test
+    fun presetFlagBuilderAddsSponsorBlockFlagOnlyWhenRequested() {
+        val withoutSb = PresetFlagBuilder.buildArgs(
+            quality = QualityPreset.VIDEO_1080P,
+            audioCode = "ru",
+            sponsorBlockRemoveSponsor = false,
+        )
+        assertFalse(withoutSb.any { it.first == "--sponsorblock-remove" })
+
+        val withSb = PresetFlagBuilder.buildArgs(
+            quality = QualityPreset.VIDEO_1080P,
+            audioCode = "ru",
+            sponsorBlockRemoveSponsor = true,
+        )
+        assertTrue(withSb.contains("--sponsorblock-remove" to "sponsor"))
+    }
+
+    @Test
+    fun subscriptionDiffFindsOnlyUnseenLeadingVideos() {
+        val feed = listOf("v5", "v4", "v3", "v2", "v1").map { id ->
+            SearchResultEntry(
+                id = id,
+                url = "https://www.youtube.com/watch?v=$id",
+                title = "Video $id",
+                artist = "Creator",
+                durationSeconds = 120,
+            )
+        }
+
+        assertTrue(SubscriptionDiff.findNewVideosSince(feed, lastSeenVideoId = null).isEmpty())
+        assertTrue(SubscriptionDiff.findNewVideosSince(feed, lastSeenVideoId = "v5").isEmpty())
+
+        val unseen = SubscriptionDiff.findNewVideosSince(feed, lastSeenVideoId = "v2", maxItems = 2)
+        assertEquals(listOf("v5", "v4"), unseen.map { it.id })
+
+        val unseenBeforeV3 = SubscriptionDiff.findNewVideosSince(feed, lastSeenVideoId = "v3", maxItems = 5)
+        assertEquals(listOf("v5", "v4"), unseenBeforeV3.map { it.id })
+    }
+
+    @Test
+    fun parseDirectStreamUrlPrefersTopLevelUrlAndFallsBackToFormats() {
+        val topLevelJson = """
+            {
+              "url": "https://rr1---sn.googlevideo.com/videoplayback?id=top",
+              "formats": [
+                { "url": "https://fallback", "acodec": "mp4a.40.2", "vcodec": "avc1" }
+              ]
+            }
+        """.trimIndent()
+        assertEquals(
+            "https://rr1---sn.googlevideo.com/videoplayback?id=top",
+            MetadataJsonParser.parseDirectStreamUrl(topLevelJson, isAudioOnly = false),
+        )
+
+        val formatsJson = """
+            {
+              "formats": [
+                { "url": "https://audio-only", "acodec": "mp4a.40.2", "vcodec": "none" },
+                { "url": "https://video-only", "acodec": "none", "vcodec": "avc1.64001f" },
+                { "url": "https://muxed-720p", "acodec": "mp4a.40.2", "vcodec": "avc1.64001f" }
+              ]
+            }
+        """.trimIndent()
+        assertEquals(
+            "https://muxed-720p",
+            MetadataJsonParser.parseDirectStreamUrl(formatsJson, isAudioOnly = false),
+        )
+        assertEquals(
+            "https://muxed-720p",
+            MetadataJsonParser.parseDirectStreamUrl(formatsJson, isAudioOnly = true),
+        )
+
+        val audioOnlyFormatsJson = """
+            {
+              "formats": [
+                { "url": "https://audio-only-opus", "acodec": "opus", "vcodec": "none" },
+                { "url": "https://video-no-audio", "acodec": "none", "vcodec": "vp9" }
+              ]
+            }
+        """.trimIndent()
+        assertEquals(
+            null,
+            MetadataJsonParser.parseDirectStreamUrl(audioOnlyFormatsJson, isAudioOnly = false),
+        )
+        assertEquals(
+            "https://audio-only-opus",
+            MetadataJsonParser.parseDirectStreamUrl(audioOnlyFormatsJson, isAudioOnly = true),
+        )
+    }
+
+    @Test
+    fun mediaEntryRemoteStreamExtensionReflectsStreamType() {
+        val remoteVideo = MediaEntry(
+            id = "stream-1",
+            title = "Live Stream Test",
+            sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            filePath = "",
+            fileName = "",
+            qualityLabel = "Онлайн",
+            audioLabel = "Поток",
+            isAudioOnly = false,
+            fileSizeBytes = 0L,
+            createdAtMillis = 0L,
+            streamUrl = "https://example.com/video.mp4",
+            isRemoteStream = true,
+        )
+        assertEquals("ONLINE", remoteVideo.extension)
+
+        val remoteAudio = remoteVideo.copy(isAudioOnly = true)
+        assertEquals("STREAM", remoteAudio.extension)
+    }
+
+    @Test
+    fun parseDirectStreamBundleExtractsDashSplitStreamsAndFpsMetadata() {
+        val dashJson = """
+            {
+              "http_headers": { "User-Agent": "RootUA/1.0" },
+              "requested_formats": [
+                {
+                  "url": "https://rr2---sn.googlevideo.com/videoplayback?mime=video/mp4",
+                  "vcodec": "avc1.64002a",
+                  "acodec": "none",
+                  "height": 1080,
+                  "fps": 60,
+                  "http_headers": { "User-Agent": "ExoDashUA/2.0" }
+                },
+                {
+                  "url": "https://rr2---sn.googlevideo.com/videoplayback?mime=audio/mp4",
+                  "vcodec": "none",
+                  "acodec": "mp4a.40.2",
+                  "http_headers": { "User-Agent": "ExoDashUA/2.0" }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val bundle = MetadataJsonParser.parseDirectStreamBundle(dashJson, isAudioOnly = false)
+        assertNotNull(bundle)
+        assertEquals("https://rr2---sn.googlevideo.com/videoplayback?mime=video/mp4", bundle?.streamUrl)
+        assertEquals("https://rr2---sn.googlevideo.com/videoplayback?mime=audio/mp4", bundle?.audioStreamUrl)
+        assertEquals("ExoDashUA/2.0", bundle?.userAgent)
+        assertEquals(1080, bundle?.height)
+        assertEquals(60f, bundle?.fps)
     }
 }

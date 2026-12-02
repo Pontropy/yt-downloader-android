@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Bundle
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -180,6 +181,14 @@ class PlayerController(
     }
 
     private fun buildMediaItem(entry: MediaEntry): MediaItem {
+        val extras = Bundle().apply {
+            entry.audioStreamUrl?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_AUDIO_STREAM_URL, it)
+            }
+            entry.streamUserAgent?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_STREAM_USER_AGENT, it)
+            }
+        }
         val metadata = MediaMetadata.Builder()
             .setTitle(entry.title)
             .setArtist(entry.artist.ifBlank { entry.qualityLabel })
@@ -187,15 +196,31 @@ class PlayerController(
                 entry.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { thumb ->
                     setArtworkUri(Uri.parse(thumb))
                 }
+                if (!extras.isEmpty) {
+                    setExtras(extras)
+                }
             }
             .build()
 
+        val mediaUri = entry.streamUrl?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+            ?: Uri.fromFile(File(entry.filePath))
+
         val builder = MediaItem.Builder()
             .setMediaId(entry.id)
-            .setUri(Uri.fromFile(File(entry.filePath)))
+            .setUri(mediaUri)
             .setMediaMetadata(metadata)
+            .apply {
+                if (!extras.isEmpty) {
+                    setRequestMetadata(
+                        MediaItem.RequestMetadata.Builder()
+                            .setMediaUri(mediaUri)
+                            .setExtras(extras)
+                            .build()
+                    )
+                }
+            }
 
-        val subFile = entry.subtitlePath?.let { File(it) }
+        val subFile = entry.subtitlePath?.takeIf { !entry.isRemoteStream }?.let { File(it) }
         if (subFile != null && subFile.exists()) {
             val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
                 .setMimeType(MimeTypes.APPLICATION_SUBRIP)
@@ -213,7 +238,10 @@ class PlayerController(
             playlistEntries = entries.toMutableList()
             val mediaItems = entries.map { buildMediaItem(it) }
             val startEntry = entries[startIndex]
-            val resumePos = if (startEntry.durationSeconds >= 60 && startEntry.lastPositionMs in 5000L until ((startEntry.durationSeconds * 1000L) - 8000L)) {
+            val resumePos = if (!startEntry.isRemoteStream &&
+                startEntry.durationSeconds >= 60 &&
+                startEntry.lastPositionMs in 5000L until ((startEntry.durationSeconds * 1000L) - 8000L)
+            ) {
                 startEntry.lastPositionMs
             } else {
                 0L
@@ -226,6 +254,11 @@ class PlayerController(
             syncStateFromPlayer(controller)
             ensureAudioEffectsAttached()
         }
+    }
+
+    fun playRemoteStream(entry: MediaEntry) {
+        if (entry.streamUrl.isNullOrBlank()) return
+        playPlaylist(listOf(entry), 0)
     }
 
     fun playNext(entry: MediaEntry) {
@@ -623,18 +656,19 @@ class PlayerController(
                             _state.value = _state.value.copy(durationMs = knownDur)
                         }
                         persistTickCounter++
-                        if (persistTickCounter % 120 == 0) {
+                        if (persistTickCounter % 16 == 0) {
                             persistCurrentPosition(controller, pos)
                         }
                     }
                 }
-                delay(16L)
+                delay(120L)
             }
         }
     }
 
     private fun persistCurrentPosition(controller: Player, explicitPosMs: Long? = null) {
         val currentEntry = _state.value.currentEntry ?: return
+        if (currentEntry.isRemoteStream) return
         val dur = controller.duration.takeIf { it > 0L } ?: (currentEntry.durationSeconds * 1000L)
         if (dur < 60_000L) return
         val pos = (explicitPosMs ?: controller.currentPosition).coerceAtLeast(0L)
@@ -681,7 +715,8 @@ class PlayerController(
             loadSubtitlesForEntry(entry)
         }
 
-        var subsAvailable = entry?.subtitlePath?.let { File(it).exists() } == true || currentSubtitleCues.isNotEmpty()
+        var subsAvailable = (entry?.isRemoteStream != true &&
+            entry?.subtitlePath?.let { File(it).exists() } == true) || currentSubtitleCues.isNotEmpty()
         val audioTracks = mutableListOf<InternalAudioTrack>()
         player.currentTracks.groups.forEachIndexed { gIdx, group ->
             if (group.type == C.TRACK_TYPE_TEXT) {

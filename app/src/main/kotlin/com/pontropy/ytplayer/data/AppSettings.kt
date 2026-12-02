@@ -10,8 +10,32 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+@Serializable
+data class SubscribedChannel(
+    val channelId: String,
+    val title: String,
+    val handle: String = "",
+    val subscriberCountText: String = "",
+    val avatarUrl: String? = null,
+    val bannerUrl: String? = null,
+    val isVerified: Boolean = false,
+    val lastSeenVideoId: String? = null,
+    val autoDownloadNew: Boolean = false,
+) {
+    fun toSearchEntry(): ChannelSearchEntry = ChannelSearchEntry(
+        channelId = channelId,
+        title = title,
+        handle = handle,
+        subscriberCountText = subscriberCountText,
+        avatarUrl = avatarUrl,
+        bannerUrl = bannerUrl,
+        isVerified = isVerified,
+    )
+}
 
 val DEFAULT_CUSTOM_SEARCH_PRESETS: List<String> = listOf(
     "Музыка",
@@ -30,6 +54,7 @@ data class AppSettings(
     val musicAudioCode: String = AudioLanguages.ORIGINAL,
     val maxConcurrentDownloads: Int = 2,
     val downloadSubtitles: Boolean = false,
+    val sponsorBlockEnabled: Boolean = false,
     val videoTreeUri: String? = null,
     val musicTreeUri: String? = null,
     val themeMode: AppThemeMode = AppThemeMode.NOTHING_OS,
@@ -37,6 +62,11 @@ data class AppSettings(
     val hasCookiesFile: Boolean = false,
     val recentSearchQueries: List<String> = emptyList(),
     val customSearchPresets: List<String> = DEFAULT_CUSTOM_SEARCH_PRESETS,
+    val subscribedChannels: List<SubscribedChannel> = emptyList(),
+    val autoCheckSubscriptions: Boolean = false,
+    val autoCheckIntervalHours: Int = 24,
+    val autoCheckWifiOnly: Boolean = true,
+    val autoDownloadSubscriptions: Boolean = false,
 ) {
     fun audioCodeFor(preset: QualityPreset): String =
         if (preset.isAudioOnly) musicAudioCode else videoAudioCode
@@ -52,6 +82,7 @@ class AppSettingsRepository(private val context: Context) {
         val MUSIC_AUDIO = stringPreferencesKey("music_audio_code")
         val MAX_CONCURRENT = intPreferencesKey("max_concurrent_downloads")
         val DOWNLOAD_SUBS = booleanPreferencesKey("download_subtitles")
+        val SPONSOR_BLOCK = booleanPreferencesKey("sponsor_block_enabled")
         val VIDEO_TREE_URI = stringPreferencesKey("video_tree_uri")
         val MUSIC_TREE_URI = stringPreferencesKey("music_tree_uri")
         val THEME = stringPreferencesKey("theme_mode")
@@ -59,6 +90,11 @@ class AppSettingsRepository(private val context: Context) {
         val HAS_COOKIES_FILE = booleanPreferencesKey("has_cookies_file")
         val RECENT_SEARCHES = stringPreferencesKey("recent_search_queries")
         val CUSTOM_SEARCH_PRESETS = stringPreferencesKey("custom_search_presets")
+        val SUBSCRIBED_CHANNELS = stringPreferencesKey("subscribed_channels")
+        val AUTO_CHECK_SUBS = booleanPreferencesKey("auto_check_subscriptions")
+        val AUTO_CHECK_INTERVAL_HOURS = intPreferencesKey("auto_check_interval_hours")
+        val AUTO_CHECK_WIFI_ONLY = booleanPreferencesKey("auto_check_wifi_only")
+        val AUTO_DOWNLOAD_SUBS = booleanPreferencesKey("auto_download_subscriptions")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -79,11 +115,20 @@ class AppSettingsRepository(private val context: Context) {
             DEFAULT_CUSTOM_SEARCH_PRESETS
         }
 
+        val subsList = prefs[Keys.SUBSCRIBED_CHANNELS]?.let { raw ->
+            runCatching { json.decodeFromString<List<SubscribedChannel>>(raw) }.getOrNull()
+        } ?: emptyList()
+
+        val intervalHours = (prefs[Keys.AUTO_CHECK_INTERVAL_HOURS] ?: 24).let {
+            if (it == 12) 12 else 24
+        }
+
         AppSettings(
             videoAudioCode = videoAudio,
             musicAudioCode = musicAudio,
             maxConcurrentDownloads = conc,
             downloadSubtitles = prefs[Keys.DOWNLOAD_SUBS] ?: false,
+            sponsorBlockEnabled = prefs[Keys.SPONSOR_BLOCK] ?: false,
             videoTreeUri = prefs[Keys.VIDEO_TREE_URI]?.takeIf { it.isNotBlank() },
             musicTreeUri = prefs[Keys.MUSIC_TREE_URI]?.takeIf { it.isNotBlank() },
             themeMode = AppThemeMode.fromId(prefs[Keys.THEME]),
@@ -91,6 +136,11 @@ class AppSettingsRepository(private val context: Context) {
             hasCookiesFile = prefs[Keys.HAS_COOKIES_FILE] ?: false,
             recentSearchQueries = recentList,
             customSearchPresets = customList,
+            subscribedChannels = subsList,
+            autoCheckSubscriptions = prefs[Keys.AUTO_CHECK_SUBS] ?: false,
+            autoCheckIntervalHours = intervalHours,
+            autoCheckWifiOnly = prefs[Keys.AUTO_CHECK_WIFI_ONLY] ?: true,
+            autoDownloadSubscriptions = prefs[Keys.AUTO_DOWNLOAD_SUBS] ?: false,
         )
     }
 
@@ -176,4 +226,86 @@ class AppSettingsRepository(private val context: Context) {
             prefs.remove(Keys.CUSTOM_SEARCH_PRESETS)
         }
     }
+
+    suspend fun setSponsorBlockEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.SPONSOR_BLOCK] = enabled }
+    }
+
+    suspend fun toggleChannelSubscription(channel: SubscribedChannel): Boolean {
+        var added = false
+        context.settingsDataStore.edit { prefs ->
+            val current = decodeSubs(prefs[Keys.SUBSCRIBED_CHANNELS])
+            val exists = current.any { it.channelId == channel.channelId }
+            added = !exists
+            val updated = if (exists) {
+                current.filterNot { it.channelId == channel.channelId }
+            } else {
+                listOf(channel) + current
+            }
+            prefs[Keys.SUBSCRIBED_CHANNELS] = json.encodeToString(updated)
+        }
+        return added
+    }
+
+    suspend fun setChannelAutoDownload(channelId: String, enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            val current = decodeSubs(prefs[Keys.SUBSCRIBED_CHANNELS])
+            val updated = current.map {
+                if (it.channelId == channelId) it.copy(autoDownloadNew = enabled) else it
+            }
+            prefs[Keys.SUBSCRIBED_CHANNELS] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun updateChannelSnapshot(
+        channelId: String,
+        lastSeenVideoId: String?,
+        bannerUrl: String? = null,
+        avatarUrl: String? = null,
+        subscriberCountText: String? = null,
+    ) {
+        context.settingsDataStore.edit { prefs ->
+            val current = decodeSubs(prefs[Keys.SUBSCRIBED_CHANNELS])
+            var changed = false
+            val updated = current.map { ch ->
+                if (ch.channelId == channelId) {
+                    val next = ch.copy(
+                        lastSeenVideoId = lastSeenVideoId ?: ch.lastSeenVideoId,
+                        bannerUrl = bannerUrl ?: ch.bannerUrl,
+                        avatarUrl = avatarUrl ?: ch.avatarUrl,
+                        subscriberCountText = subscriberCountText?.takeIf { it.isNotBlank() }
+                            ?: ch.subscriberCountText,
+                    )
+                    if (next != ch) changed = true
+                    next
+                } else {
+                    ch
+                }
+            }
+            if (changed) {
+                prefs[Keys.SUBSCRIBED_CHANNELS] = json.encodeToString(updated)
+            }
+        }
+    }
+
+    suspend fun setAutoCheckSubscriptions(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_CHECK_SUBS] = enabled }
+    }
+
+    suspend fun setAutoCheckIntervalHours(hours: Int) {
+        val safeHours = if (hours == 12) 12 else 24
+        context.settingsDataStore.edit { it[Keys.AUTO_CHECK_INTERVAL_HOURS] = safeHours }
+    }
+
+    suspend fun setAutoCheckWifiOnly(wifiOnly: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_CHECK_WIFI_ONLY] = wifiOnly }
+    }
+
+    suspend fun setAutoDownloadSubscriptions(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_DOWNLOAD_SUBS] = enabled }
+    }
+
+    private fun decodeSubs(raw: String?): List<SubscribedChannel> =
+        raw?.let { runCatching { json.decodeFromString<List<SubscribedChannel>>(it) }.getOrNull() }
+            ?: emptyList()
 }

@@ -23,7 +23,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
@@ -31,15 +30,12 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
 enum class QueueItemStatus {
     PENDING,
@@ -59,6 +55,7 @@ data class QueueItem(
     val quality: QualityPreset,
     val audioCode: String,
     val downloadSubtitles: Boolean = false,
+    val sponsorBlock: Boolean = false,
     val formatSuffix: String? = null,
     val status: QueueItemStatus = QueueItemStatus.PENDING,
     val progressPercent: Float? = null,
@@ -78,6 +75,7 @@ data class PendingDownloadSpec(
     val thumbnailUrl: String? = null,
     val durationSeconds: Int = 0,
     val downloadSubtitles: Boolean = false,
+    val sponsorBlock: Boolean = false,
     val formatSuffix: String? = null,
 )
 
@@ -130,6 +128,13 @@ enum class SearchSource(val label: String) {
     YOUTUBE("YouTube"),
     YOUTUBE_MUSIC("YT Music"),
     AUTHORS("Авторы"),
+    SUBSCRIPTIONS("Подписки"),
+}
+
+sealed interface StreamResolveState {
+    data object Idle : StreamResolveState
+    data class Loading(val entry: SearchResultEntry) : StreamResolveState
+    data class Error(val entry: SearchResultEntry, val message: String) : StreamResolveState
 }
 
 data class SearchResultEntry(
@@ -1162,9 +1167,172 @@ object MetadataJsonParser {
         }
     }
 
+    fun parseDirectStreamUrl(rawJson: String, isAudioOnly: Boolean): String? {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val topUrl = root.str("url")?.trim()?.takeIf { it.isPlayableHttpUrl() }
+        if (topUrl != null) return topUrl
+
+        val formats = runCatching { root["formats"]?.jsonArray }.getOrNull() ?: return null
+        return formats.mapNotNull { elem -> elem as? JsonObject }
+            .filter { fmt ->
+                val url = fmt.str("url")?.takeIf { it.isPlayableHttpUrl() }
+                val acodec = fmt.str("acodec")
+                val vcodec = fmt.str("vcodec")
+                url != null &&
+                    !acodec.isNullOrBlank() &&
+                    acodec != "none" &&
+                    (isAudioOnly || (!vcodec.isNullOrBlank() && vcodec != "none"))
+            }
+            .lastOrNull()
+            ?.str("url")
+    }
+
+    fun parseDirectStreamBundle(rawJson: String, isAudioOnly: Boolean): ResolvedStreamBundle? {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val rootUa = extractUserAgent(root)
+
+        val requestedFormats = runCatching { root["requested_formats"]?.jsonArray }.getOrNull()
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+
+        if (requestedFormats.isNotEmpty()) {
+            if (isAudioOnly) {
+                val audioFmt = requestedFormats.lastOrNull { fmt ->
+                    val url = fmt.str("url")?.takeIf { it.isPlayableHttpUrl() }
+                    val acodec = fmt.str("acodec")
+                    url != null && !acodec.isNullOrBlank() && acodec != "none"
+                } ?: requestedFormats.lastOrNull { it.str("url")?.isPlayableHttpUrl() == true }
+                val audioUrl = audioFmt?.str("url")?.trim()
+                if (!audioUrl.isNullOrBlank()) {
+                    return ResolvedStreamBundle(
+                        streamUrl = audioUrl,
+                        audioStreamUrl = null,
+                        userAgent = extractUserAgent(audioFmt) ?: rootUa,
+                    )
+                }
+            } else {
+                val videoFmt = requestedFormats.firstOrNull { fmt ->
+                    val url = fmt.str("url")?.takeIf { it.isPlayableHttpUrl() }
+                    val vcodec = fmt.str("vcodec")
+                    url != null && !vcodec.isNullOrBlank() && vcodec != "none"
+                }
+                val audioFmt = requestedFormats.firstOrNull { fmt ->
+                    val url = fmt.str("url")?.takeIf { it.isPlayableHttpUrl() }
+                    val acodec = fmt.str("acodec")
+                    val vcodec = fmt.str("vcodec")
+                    url != null &&
+                        !acodec.isNullOrBlank() &&
+                        acodec != "none" &&
+                        (vcodec.isNullOrBlank() || vcodec == "none" || url != videoFmt?.str("url"))
+                }
+                val videoUrl = videoFmt?.str("url")?.trim()
+                if (!videoUrl.isNullOrBlank()) {
+                    val audioUrl = audioFmt?.str("url")?.trim()?.takeIf { it != videoUrl }
+                    return ResolvedStreamBundle(
+                        streamUrl = videoUrl,
+                        audioStreamUrl = audioUrl,
+                        userAgent = extractUserAgent(videoFmt) ?: extractUserAgent(audioFmt) ?: rootUa,
+                        height = videoFmt.numInt("height"),
+                        fps = videoFmt.numFloat("fps"),
+                    )
+                }
+            }
+        }
+
+        val topUrl = root.str("url")?.trim()?.takeIf { it.isPlayableHttpUrl() }
+        if (topUrl != null) {
+            return ResolvedStreamBundle(
+                streamUrl = topUrl,
+                audioStreamUrl = null,
+                userAgent = rootUa,
+                height = root.numInt("height"),
+                fps = root.numFloat("fps"),
+            )
+        }
+
+        val singleUrl = parseDirectStreamUrl(rawJson, isAudioOnly)
+        if (singleUrl != null) {
+            val matchedFmt = runCatching { root["formats"]?.jsonArray }.getOrNull()
+                ?.mapNotNull { it as? JsonObject }
+                ?.lastOrNull { it.str("url") == singleUrl }
+            return ResolvedStreamBundle(
+                streamUrl = singleUrl,
+                audioStreamUrl = null,
+                userAgent = matchedFmt?.let { extractUserAgent(it) } ?: rootUa,
+                height = matchedFmt?.numInt("height"),
+                fps = matchedFmt?.numFloat("fps"),
+            )
+        }
+
+        if (!isAudioOnly) {
+            val formats = runCatching { root["formats"]?.jsonArray }.getOrNull()
+                ?.mapNotNull { it as? JsonObject }
+                .orEmpty()
+            val bestVideo = formats.filter { fmt ->
+                val url = fmt.str("url")?.takeIf { it.isPlayableHttpUrl() }
+                val vcodec = fmt.str("vcodec").orEmpty()
+                val proto = fmt.str("protocol").orEmpty()
+                val h = fmt.numInt("height") ?: 0
+                url != null &&
+                    vcodec.isNotBlank() &&
+                    vcodec != "none" &&
+                    !vcodec.startsWith("av01") &&
+                    !proto.contains("m3u8", ignoreCase = true) &&
+                    h <= 1080
+            }.maxWithOrNull(compareBy<JsonObject>({ it.numInt("height") ?: 0 }, { it.numFloat("fps") ?: 0f }))
+            val bestAudio = formats.lastOrNull { fmt ->
+                val url = fmt.str("url")?.takeIf { it.isPlayableHttpUrl() }
+                val acodec = fmt.str("acodec").orEmpty()
+                val vcodec = fmt.str("vcodec").orEmpty()
+                val proto = fmt.str("protocol").orEmpty()
+                url != null &&
+                    acodec.isNotBlank() &&
+                    acodec != "none" &&
+                    (vcodec.isBlank() || vcodec == "none") &&
+                    !proto.contains("m3u8", ignoreCase = true)
+            }
+            val videoUrl = bestVideo?.str("url")?.trim()
+            val audioUrl = bestAudio?.str("url")?.trim()
+            if (!videoUrl.isNullOrBlank() && !audioUrl.isNullOrBlank()) {
+                return ResolvedStreamBundle(
+                    streamUrl = videoUrl,
+                    audioStreamUrl = audioUrl,
+                    userAgent = extractUserAgent(bestVideo) ?: extractUserAgent(bestAudio) ?: rootUa,
+                    height = bestVideo.numInt("height"),
+                    fps = bestVideo.numFloat("fps"),
+                )
+            }
+        }
+        return null
+    }
+
+    private fun extractUserAgent(obj: JsonObject?): String? {
+        val headers = obj?.get("http_headers") as? JsonObject ?: return null
+        return (headers.str("User-Agent") ?: headers.str("user-agent"))
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun String.isPlayableHttpUrl(): Boolean =
+        startsWith("http", ignoreCase = true)
+
     private fun JsonObject.str(key: String): String? =
         runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull()
+
+    private fun JsonObject.numInt(key: String): Int? =
+        runCatching { this[key]?.jsonPrimitive?.intOrNull ?: this[key]?.jsonPrimitive?.floatOrNull?.roundToInt() }.getOrNull()
+
+    private fun JsonObject.numFloat(key: String): Float? =
+        runCatching { this[key]?.jsonPrimitive?.floatOrNull }.getOrNull()
 }
+
+data class ResolvedStreamBundle(
+    val streamUrl: String,
+    val audioStreamUrl: String? = null,
+    val userAgent: String? = null,
+    val height: Int? = null,
+    val fps: Float? = null,
+)
 
 class DownloadController(
     private val context: Context,
@@ -1190,11 +1358,18 @@ class DownloadController(
     private val _channelProfileState = MutableStateFlow<ChannelProfileUiState>(ChannelProfileUiState.Closed)
     val channelProfileState: StateFlow<ChannelProfileUiState> = _channelProfileState.asStateFlow()
 
+    private val _streamResolveState = MutableStateFlow<StreamResolveState>(StreamResolveState.Idle)
+    val streamResolveState: StateFlow<StreamResolveState> = _streamResolveState.asStateFlow()
+
+    private val _isCheckingSubscriptions = MutableStateFlow(false)
+    val isCheckingSubscriptions: StateFlow<Boolean> = _isCheckingSubscriptions.asStateFlow()
+
     private var previewJob: Job? = null
     private var playlistJob: Job? = null
     private var searchJob: Job? = null
     private var channelJob: Job? = null
     private var channelPopularJob: Job? = null
+    private var streamResolveJob: Job? = null
     private var dispatcherJob: Job? = null
     private val activeProcessIds = ConcurrentHashMap.newKeySet<String>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
@@ -1217,6 +1392,15 @@ class DownloadController(
         _searchState.value = SearchUiState.Idle
     }
 
+    fun clearStreamResolveState() {
+        streamResolveJob?.cancel()
+        _streamResolveState.value = StreamResolveState.Idle
+    }
+
+    fun cacheFetchedChannelProfile(profile: ChannelProfile) {
+        cachedChannelProfiles[profile.channelId] = profile
+    }
+
     fun closeChannelProfile() {
         channelJob?.cancel()
         channelPopularJob?.cancel()
@@ -1230,6 +1414,15 @@ class DownloadController(
         val cached = cachedChannelProfiles[preview.channelId]
         if (cached != null && cached.latestVideos.isNotEmpty()) {
             _channelProfileState.value = ChannelProfileUiState.Loaded(cached)
+            appScope.launch {
+                settingsRepository.updateChannelSnapshot(
+                    channelId = cached.channelId,
+                    lastSeenVideoId = cached.latestVideos.firstOrNull()?.id,
+                    bannerUrl = cached.bannerUrl,
+                    avatarUrl = cached.avatarUrl,
+                    subscriberCountText = cached.subscriberCountText,
+                )
+            }
             if (cached.popularVideos.isEmpty() && cached.popularToken != null && !cached.isPopularLoading) {
                 loadChannelPopular(cached.channelId)
             }
@@ -1239,11 +1432,18 @@ class DownloadController(
         channelJob = appScope.launch {
             _channelProfileState.value = ChannelProfileUiState.Loading(preview)
             val result = withContext(Dispatchers.IO) {
-                runCatching { fetchChannelProfile(preview) }
+                runCatching { YoutubeApiClient.fetchChannelProfile(preview) }
             }
             result.onSuccess { profile ->
                 cachedChannelProfiles[profile.channelId] = profile
                 _channelProfileState.value = ChannelProfileUiState.Loaded(profile)
+                settingsRepository.updateChannelSnapshot(
+                    channelId = profile.channelId,
+                    lastSeenVideoId = profile.latestVideos.firstOrNull()?.id,
+                    bannerUrl = profile.bannerUrl,
+                    avatarUrl = profile.avatarUrl,
+                    subscriberCountText = profile.subscriberCountText,
+                )
                 if (profile.popularToken != null && profile.popularVideos.isEmpty()) {
                     loadChannelPopular(profile.channelId)
                 }
@@ -1272,7 +1472,7 @@ class DownloadController(
                 } else state
             }
             val result = withContext(Dispatchers.IO) {
-                runCatching { fetchChannelPopularVideos(token, loaded.title) }
+                runCatching { YoutubeApiClient.fetchChannelPopularVideos(token, loaded.title) }
             }
             result.onSuccess { popular ->
                 val updated = ((_channelProfileState.value as? ChannelProfileUiState.Loaded)?.profile ?: loaded)
@@ -1301,11 +1501,204 @@ class DownloadController(
         }
     }
 
+    fun loadSubscriptionsFeed() {
+        closeChannelProfile()
+        searchJob?.cancel()
+        searchJob = appScope.launch {
+            _searchState.value = SearchUiState.Loading("", SearchSource.SUBSCRIPTIONS)
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val subs = settingsRepository.settingsFlow.first().subscribedChannels
+                    if (subs.isEmpty()) {
+                        return@runCatching YoutubeSearchPage(emptyList(), emptyList())
+                    }
+                    val profiles = subs.chunked(3).flatMap { batch ->
+                        coroutineScope {
+                            batch.map { sub ->
+                                async(Dispatchers.IO) {
+                                    runCatching {
+                                        YoutubeApiClient.fetchChannelProfile(sub.toSearchEntry())
+                                    }.getOrNull()?.also { prof ->
+                                        cachedChannelProfiles[prof.channelId] = prof
+                                    }
+                                }
+                            }.mapNotNull { runCatching { it.await() }.getOrNull() }
+                        }
+                    }
+
+                    profiles.forEach { prof ->
+                        settingsRepository.updateChannelSnapshot(
+                            channelId = prof.channelId,
+                            lastSeenVideoId = prof.latestVideos.firstOrNull()?.id,
+                            bannerUrl = prof.bannerUrl,
+                            avatarUrl = prof.avatarUrl,
+                            subscriberCountText = prof.subscriberCountText,
+                        )
+                    }
+
+                    val profileMap = profiles.associateBy { it.channelId }
+                    val channelEntries = subs.map { sub ->
+                        val prof = profileMap[sub.channelId]
+                        if (prof != null) {
+                            ChannelSearchEntry(
+                                channelId = prof.channelId,
+                                title = prof.title,
+                                handle = prof.handle,
+                                subscriberCountText = prof.subscriberCountText,
+                                description = prof.description,
+                                avatarUrl = prof.avatarUrl,
+                                bannerUrl = prof.bannerUrl,
+                                isVerified = prof.isVerified,
+                            )
+                        } else {
+                            sub.toSearchEntry()
+                        }
+                    }
+
+                    val interleaved = buildList {
+                        val maxPerChannel = 4
+                        val seen = mutableSetOf<String>()
+                        for (idx in 0 until maxPerChannel) {
+                            profiles.forEach { prof ->
+                                val item = prof.latestVideos.getOrNull(idx)
+                                if (item != null && seen.add(item.id)) {
+                                    add(item)
+                                }
+                            }
+                        }
+                    }
+
+                    YoutubeSearchPage(videos = interleaved, channels = channelEntries)
+                }
+            }
+            result.onSuccess { page ->
+                _searchState.value = SearchUiState.Loaded(
+                    query = "",
+                    source = SearchSource.SUBSCRIPTIONS,
+                    results = page.videos,
+                    channels = page.channels,
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _searchState.value = SearchUiState.Error(
+                    "",
+                    SearchSource.SUBSCRIPTIONS,
+                    mapFriendlyError(err.message ?: "Не удалось загрузить ленту подписок"),
+                )
+            }
+        }
+    }
+
+    suspend fun checkSubscriptionsNow(): Result<SubscriptionCheckSummary> {
+        if (_isCheckingSubscriptions.value) {
+            return Result.success(SubscriptionCheckSummary(0, 0, 0, emptyList()))
+        }
+        _isCheckingSubscriptions.value = true
+        return try {
+            val app = context.applicationContext as com.pontropy.ytplayer.YTPlayerApplication
+            runCatching {
+                ChannelSubscriptionWorker.runSubscriptionSync(
+                    context = context,
+                    app = app,
+                    isBackgroundWorker = false,
+                )
+            }
+        } finally {
+            _isCheckingSubscriptions.value = false
+        }
+    }
+
+    fun resolveAndPlayOnline(
+        entry: SearchResultEntry,
+        ensureReady: suspend () -> Boolean,
+        onReadyToPlay: (MediaEntry) -> Unit,
+    ) {
+        streamResolveJob?.cancel()
+        streamResolveJob = appScope.launch {
+            _streamResolveState.value = StreamResolveState.Loading(entry)
+            if (!ensureReady()) {
+                _streamResolveState.value = StreamResolveState.Error(entry, "Движок yt-dlp ещё не готов")
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val formatExpr = if (entry.isMusic) {
+                        "bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[protocol!*=m3u8]/bestaudio/best"
+                    } else {
+                        "bv*[height<=1080][fps<=60][vcodec^=avc1][protocol!*=m3u8]+ba[ext=m4a][protocol!*=m3u8]/" +
+                            "bv*[height<=1080][fps<=60][vcodec!*=av01][protocol!*=m3u8]+ba[protocol!*=m3u8]/" +
+                            "best[ext=mp4][height<=1080][vcodec!*=av01][protocol!*=m3u8]/" +
+                            "best[ext=mp4][protocol!*=m3u8]/best"
+                    }
+                    val req = YoutubeDLRequest(entry.url).apply {
+                        addOption("-f", formatExpr)
+                        addOption("--no-playlist")
+                        addOption("--dump-single-json")
+                        addOption("--skip-download")
+                        addOption("--no-warnings")
+                        addOption("--retries", "1")
+                        addOption("--extractor-retries", "1")
+                        addOption("--socket-timeout", "10")
+                        applyCookiesIfPresent(this)
+                    }
+                    val resp = YoutubeDL.getInstance().execute(req, "stream_${UUID.randomUUID()}")
+                    val streamBundle = MetadataJsonParser.parseDirectStreamBundle(
+                        rawJson = resp.out,
+                        isAudioOnly = entry.isMusic,
+                    ) ?: error("Не удалось получить прямой поток для просмотра")
+                    val parsedMeta = MetadataJsonParser.parseSingleVideo(resp.out, entry.url)
+                    val qualityLabel = if (entry.isMusic) {
+                        "Онлайн аудио"
+                    } else {
+                        val heightPart = streamBundle.height?.takeIf { it > 0 }?.let { "${it}p" }
+                        val fpsRounded = streamBundle.fps?.roundToInt()?.takeIf { it > 0 }
+                        val fpsPart = fpsRounded?.takeIf { it > 30 }?.let { "${it}fps" }
+                        listOfNotNull(heightPart, fpsPart).joinToString(" ").ifBlank { "Онлайн видео" }
+                    }
+
+                    MediaEntry(
+                        id = "stream_${entry.id}",
+                        title = parsedMeta?.title?.takeIf { it.isNotBlank() } ?: entry.title,
+                        artist = parsedMeta?.artist?.takeIf { it.isNotBlank() } ?: entry.artist,
+                        sourceUrl = entry.url,
+                        filePath = "",
+                        streamUrl = streamBundle.streamUrl,
+                        audioStreamUrl = streamBundle.audioStreamUrl,
+                        streamUserAgent = streamBundle.userAgent,
+                        fileName = if (entry.isMusic) "STREAM_AUDIO.m4a" else "STREAM_ONLINE.mp4",
+                        thumbnailUrl = parsedMeta?.thumbnailUrl ?: entry.thumbnailUrl,
+                        durationSeconds = parsedMeta?.durationSeconds?.takeIf { it > 0 } ?: entry.durationSeconds,
+                        qualityLabel = qualityLabel,
+                        audioLabel = if (streamBundle.audioStreamUrl != null) "DASH" else "Поток",
+                        isAudioOnly = entry.isMusic,
+                        fileSizeBytes = 0L,
+                        createdAtMillis = System.currentTimeMillis(),
+                        isRemoteStream = true,
+                    )
+                }
+            }
+            result.onSuccess { remoteEntry ->
+                _streamResolveState.value = StreamResolveState.Idle
+                onReadyToPlay(remoteEntry)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _streamResolveState.value = StreamResolveState.Error(
+                    entry = entry,
+                    message = mapFriendlyError(err.message ?: "Не удалось открыть онлайн-просмотр"),
+                )
+            }
+        }
+    }
+
     fun searchCatalog(
         rawQuery: String,
         source: SearchSource,
         ensureReady: suspend () -> Boolean,
     ) {
+        if (source == SearchSource.SUBSCRIPTIONS) {
+            loadSubscriptionsFeed()
+            return
+        }
         val query = rawQuery.trim()
         if (query.isBlank()) {
             clearSearch()
@@ -1319,17 +1712,18 @@ class DownloadController(
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     when (source) {
+                        SearchSource.SUBSCRIPTIONS -> YoutubeSearchPage(emptyList(), emptyList())
                         SearchSource.AUTHORS -> {
-                            val page = fetchYoutubeSearchPage(
+                            val page = YoutubeApiClient.fetchSearchPage(
                                 query = query,
-                                innerTubeParams = CHANNEL_SEARCH_PARAMS,
-                                webSp = CHANNEL_SEARCH_SP,
+                                innerTubeParams = YoutubeApiClient.CHANNEL_SEARCH_PARAMS,
+                                webSp = YoutubeApiClient.CHANNEL_SEARCH_SP,
                             )
                             val enriched = enrichChannelsWithBanners(page.channels, maxEnrich = 4)
                             YoutubeSearchPage(videos = emptyList(), channels = enriched)
                         }
                         SearchSource.YOUTUBE -> {
-                            val page = fetchYoutubeSearchPage(query = query)
+                            val page = YoutubeApiClient.fetchSearchPage(query = query)
                             if (page.videos.isNotEmpty() || page.channels.isNotEmpty()) {
                                 val enriched = enrichChannelsWithBanners(page.channels, maxEnrich = 1)
                                 return@runCatching YoutubeSearchPage(videos = page.videos, channels = enriched)
@@ -1397,29 +1791,6 @@ class DownloadController(
         }
     }
 
-    private fun fetchYoutubeSearchPage(
-        query: String,
-        innerTubeParams: String? = null,
-        webSp: String? = null,
-    ): YoutubeSearchPage {
-        val innerTubePage = runCatching {
-            val respJson = postInnerTube(
-                endpoint = "search",
-                payload = buildJsonObject {
-                    put("query", query)
-                    if (!innerTubeParams.isNullOrBlank()) put("params", innerTubeParams)
-                },
-            )
-            if (respJson.isBlank()) YoutubeSearchPage(emptyList(), emptyList())
-            else MetadataJsonParser.parseYoutubeSearchPayloadJson(respJson)
-        }.getOrNull()
-        if (innerTubePage != null && (innerTubePage.videos.isNotEmpty() || innerTubePage.channels.isNotEmpty())) {
-            return innerTubePage
-        }
-        return runCatching { fetchYoutubeWebSearchPayload(query, webSp) }
-            .getOrDefault(YoutubeSearchPage(emptyList(), emptyList()))
-    }
-
     private suspend fun enrichChannelsWithBanners(
         channels: List<ChannelSearchEntry>,
         maxEnrich: Int,
@@ -1431,7 +1802,7 @@ class DownloadController(
                 toEnrich.map { ch ->
                     async(Dispatchers.IO) {
                         val profile = cachedChannelProfiles[ch.channelId]
-                            ?: runCatching { fetchChannelProfile(ch) }.getOrNull()?.also {
+                            ?: runCatching { YoutubeApiClient.fetchChannelProfile(ch) }.getOrNull()?.also {
                                 cachedChannelProfiles[ch.channelId] = it
                             }
                         ch.channelId to profile
@@ -1454,126 +1825,6 @@ class DownloadController(
                 isVerified = ch.isVerified || p.isVerified,
             )
         }
-    }
-
-    private fun fetchChannelProfile(preview: ChannelSearchEntry): ChannelProfile {
-        val primaryJson = runCatching {
-            postInnerTube(
-                endpoint = "browse",
-                payload = buildJsonObject {
-                    put("browseId", preview.channelId)
-                    put("params", DEFAULT_CHANNEL_VIDEOS_PARAMS)
-                },
-            )
-        }.getOrNull().orEmpty()
-
-        var profile = if (primaryJson.isNotBlank()) {
-            MetadataJsonParser.parseChannelBrowseJson(primaryJson, preview)
-        } else null
-
-        if (profile == null || (profile.latestVideos.isEmpty() && profile.videosTabParams != null)) {
-            val altParams = profile?.videosTabParams
-            if (!altParams.isNullOrBlank() && altParams != DEFAULT_CHANNEL_VIDEOS_PARAMS) {
-                val altJson = runCatching {
-                    postInnerTube(
-                        endpoint = "browse",
-                        payload = buildJsonObject {
-                            put("browseId", preview.channelId)
-                            put("params", altParams)
-                        },
-                    )
-                }.getOrNull().orEmpty()
-                if (altJson.isNotBlank()) {
-                    MetadataJsonParser.parseChannelBrowseJson(altJson, preview)?.let { profile = it }
-                }
-            }
-        }
-
-        if (profile == null) {
-            val html = fetchYoutubeHtml("https://www.youtube.com/channel/${preview.channelId}/videos?hl=en")
-            if (html.isNotBlank()) {
-                profile = MetadataJsonParser.parseChannelBrowseHtml(html, preview)
-            }
-        }
-
-        return profile ?: error("Не удалось получить данные канала")
-    }
-
-    private fun fetchChannelPopularVideos(token: String, channelTitle: String): List<SearchResultEntry> {
-        val respJson = postInnerTube(
-            endpoint = "browse",
-            payload = buildJsonObject { put("continuation", token) },
-        )
-        if (respJson.isBlank()) return emptyList()
-        return MetadataJsonParser.parseYoutubeSearchJson(
-            rawJson = respJson,
-            defaultArtist = channelTitle,
-            limit = 30,
-        )
-    }
-
-    private fun postInnerTube(endpoint: String, payload: JsonObject): String {
-        val url = URL("https://www.youtube.com/youtubei/v1/$endpoint?prettyPrint=false")
-        val fullBody = buildJsonObject {
-            putJsonObject("context") {
-                putJsonObject("client") {
-                    put("clientName", "WEB")
-                    put("clientVersion", "2.20261125.00.00")
-                    put("hl", "en")
-                    put("gl", "US")
-                }
-            }
-            payload.forEach { (k, v) -> put(k, v) }
-        }.toString()
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            setRequestProperty("User-Agent", YOUTUBE_WEB_USER_AGENT)
-            setRequestProperty("Cookie", "SOCS=CAI")
-        }
-        return try {
-            conn.outputStream.use { it.write(fullBody.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return ""
-            conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun fetchYoutubeWebSearchPayload(query: String, sp: String? = null): YoutubeSearchPage {
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val spSuffix = if (!sp.isNullOrBlank()) "&sp=$sp" else ""
-        val html = fetchYoutubeHtml("https://www.youtube.com/results?search_query=$encoded&hl=en$spSuffix")
-        return if (html.isBlank()) YoutubeSearchPage(emptyList(), emptyList())
-        else MetadataJsonParser.parseYoutubeWebSearchPayloadHtml(html)
-    }
-
-    private fun fetchYoutubeHtml(urlString: String): String {
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            setRequestProperty("User-Agent", YOUTUBE_WEB_USER_AGENT)
-            setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-            setRequestProperty("Cookie", "SOCS=CAI")
-        }
-        return try {
-            if (conn.responseCode !in 200..299) return ""
-            conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private companion object {
-        const val CHANNEL_SEARCH_PARAMS = "EgIQAg=="
-        const val CHANNEL_SEARCH_SP = "EgIQAg%3D%3D"
-        const val DEFAULT_CHANNEL_VIDEOS_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
-        const val YOUTUBE_WEB_USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
     fun fetchPreview(url: String, ensureReady: suspend () -> Boolean) {
@@ -1731,6 +1982,7 @@ class DownloadController(
 
     fun enqueueSpecs(
         specs: List<PendingDownloadSpec>,
+        startForegroundService: Boolean = true,
         ensureReady: suspend () -> Boolean,
     ) {
         if (specs.isEmpty()) return
@@ -1748,6 +2000,7 @@ class DownloadController(
                 quality = spec.preset,
                 audioCode = spec.audioCode,
                 downloadSubtitles = spec.downloadSubtitles,
+                sponsorBlock = spec.sponsorBlock,
                 formatSuffix = spec.formatSuffix,
             )
         }
@@ -1762,12 +2015,20 @@ class DownloadController(
         val fmtSummary = newItems.map { it.quality.shortLabel }.distinct().take(4).joinToString(", ")
         appendLog("В очередь: ${newItems.size} задач ($fmtSummary)")
 
-        DownloadForegroundService.ensureStarted(context)
+        if (startForegroundService) {
+            DownloadForegroundService.ensureStarted(context)
+        }
 
         if (dispatcherJob?.isActive != true) {
             dispatcherJob = appScope.launch {
                 runQueuePool(ensureReady)
             }
+        }
+    }
+
+    suspend fun awaitIdleQueue() {
+        _queue.first { list ->
+            list.none { it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING }
         }
     }
 
@@ -1939,6 +2200,7 @@ class DownloadController(
                     next.quality,
                     next.audioCode,
                     downloadSubtitles = false,
+                    sponsorBlockRemoveSponsor = next.sponsorBlock,
                 ).forEach { (flag, value) ->
                     if (value != null) addOption(flag, value) else addOption(flag)
                 }

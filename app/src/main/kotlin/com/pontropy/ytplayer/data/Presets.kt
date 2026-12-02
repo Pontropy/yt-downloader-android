@@ -212,12 +212,13 @@ object PresetFlagBuilder {
     }
 
     /**
-     * Build the exact yt-dlp CLI flag pairs for quality preset, audio language, and optional subtitles.
+     * Build the exact yt-dlp CLI flag pairs for quality preset, audio language, subtitles, and SponsorBlock.
      */
     fun buildArgs(
         quality: QualityPreset,
         audioCode: String,
         downloadSubtitles: Boolean = false,
+        sponsorBlockRemoveSponsor: Boolean = false,
     ): List<Pair<String, String?>> {
         val normAudio = AudioLanguages.normalizeCode(audioCode)
         val audioSelector = if (normAudio == AudioLanguages.ORIGINAL) {
@@ -294,22 +295,29 @@ object PresetFlagBuilder {
             )
         }
 
-        if (!downloadSubtitles || quality.isAudioOnly) {
-            return baseArgs
-        }
-
-        val subLangs = if (normAudio != AudioLanguages.ORIGINAL && normAudio != AudioLanguages.RUSSIAN) {
-            "$normAudio,ru,en"
+        val subArgs = if (!downloadSubtitles || quality.isAudioOnly) {
+            emptyList()
         } else {
-            "ru,en"
+            val subLangs = if (normAudio != AudioLanguages.ORIGINAL && normAudio != AudioLanguages.RUSSIAN) {
+                "$normAudio,ru,en"
+            } else {
+                "ru,en"
+            }
+            listOf(
+                "--write-subs" to null,
+                "--write-auto-subs" to null,
+                "--sub-langs" to subLangs,
+                "--convert-subs" to "srt",
+            )
         }
 
-        return baseArgs + listOf(
-            "--write-subs" to null,
-            "--write-auto-subs" to null,
-            "--sub-langs" to subLangs,
-            "--convert-subs" to "srt",
-        )
+        val sponsorArgs = if (sponsorBlockRemoveSponsor) {
+            listOf("--sponsorblock-remove" to "sponsor")
+        } else {
+            emptyList()
+        }
+
+        return baseArgs + subArgs + sponsorArgs
     }
 }
 

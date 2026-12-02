@@ -107,6 +107,7 @@ fun DownloadPickerSheet(
     var selectedMusic by remember(urls) { mutableStateOf<Set<QualityPreset>>(emptySet()) }
     var selectedAudio by remember(urls) { mutableStateOf(PICKER_AUDIO_FROM_SETTINGS) }
     var downloadSubs by remember(urls) { mutableStateOf(settings.downloadSubtitles) }
+    var useSponsorBlock by remember(urls) { mutableStateOf(settings.sponsorBlockEnabled) }
     var selectedPlaylistIds by remember(playlistState) {
         val loaded = playlistState as? PlaylistLoadState.Loaded
         mutableStateOf(loaded?.entries?.map { it.id }?.toSet() ?: emptySet())
@@ -370,6 +371,28 @@ fun DownloadPickerSheet(
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "SponsorBlock: вырезать рекламу",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = "Автоудаление спонсорских вставок",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = useSponsorBlock,
+                    onCheckedChange = { useSponsorBlock = it },
+                )
+            }
+
             // Playlist / Album expansion
             if (hasPlaylistUrl) {
                 HorizontalDivider()
@@ -535,6 +558,7 @@ fun DownloadPickerSheet(
                                             thumbnailUrl = thumb,
                                             durationSeconds = dur,
                                             downloadSubtitles = downloadSubs && !preset.isAudioOnly,
+                                            sponsorBlock = useSponsorBlock,
                                             formatSuffix = if (!preset.isAudioOnly && multiVideo) preset.id else null,
                                         )
                                     )

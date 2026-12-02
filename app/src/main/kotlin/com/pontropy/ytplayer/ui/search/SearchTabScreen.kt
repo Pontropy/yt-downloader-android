@@ -12,6 +12,8 @@ import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,12 +29,14 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
@@ -44,6 +48,7 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,6 +60,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -88,18 +94,30 @@ import com.pontropy.ytplayer.data.ChannelSearchEntry
 import com.pontropy.ytplayer.data.SearchResultEntry
 import com.pontropy.ytplayer.data.SearchSource
 import com.pontropy.ytplayer.data.SearchUiState
+import com.pontropy.ytplayer.data.StreamResolveState
+import com.pontropy.ytplayer.data.SubscribedChannel
 import com.pontropy.ytplayer.ui.formatDurationSeconds
 
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SearchTabScreen(
     searchState: SearchUiState,
     channelProfileState: ChannelProfileUiState,
+    streamResolveState: StreamResolveState,
     recentQueries: List<String>,
     customPresets: List<String>,
+    subscribedChannels: List<SubscribedChannel>,
+    isCheckingSubscriptions: Boolean,
     onSearch: (query: String, source: SearchSource) -> Unit,
+    onLoadSubscriptionsFeed: () -> Unit,
+    onCheckSubscriptionsNow: () -> Unit,
     onOpenChannel: (ChannelSearchEntry) -> Unit,
     onCloseChannel: () -> Unit,
     onLoadPopularVideos: () -> Unit,
+    onToggleSubscribeChannel: (SubscribedChannel) -> Unit,
+    onToggleChannelAutoDownload: (String, Boolean) -> Unit,
+    onPlayOnline: (SearchResultEntry) -> Unit,
+    onDismissStreamResolve: () -> Unit,
     onRemoveRecentQuery: (String) -> Unit,
     onClearRecentQueries: () -> Unit,
     onSaveCustomPresets: (List<String>) -> Unit,
@@ -119,52 +137,61 @@ fun SearchTabScreen(
     val searchInteractionSource = remember { MutableInteractionSource() }
     val hasHistory by rememberUpdatedState(recentQueries.isNotEmpty())
 
-    if (channelProfileState !is ChannelProfileUiState.Closed) {
-        ChannelProfileScreen(
-            state = channelProfileState,
-            onBack = onCloseChannel,
-            onRetryOpen = onOpenChannel,
-            onLoadPopular = onLoadPopularVideos,
-            onPickToDownload = onPickToDownload,
-            onCopyToUrlField = onCopyToUrlField,
-            modifier = modifier,
+    Column(modifier = modifier.fillMaxSize()) {
+        StreamResolveBanner(
+            streamResolveState = streamResolveState,
+            onDismiss = onDismissStreamResolve,
         )
-        return
-    }
 
-    LaunchedEffect(searchInteractionSource) {
-        searchInteractionSource.interactions.collect { interaction ->
-            if (interaction is PressInteraction.Release && hasHistory) {
-                isHistoryOpen = true
+        if (channelProfileState !is ChannelProfileUiState.Closed) {
+            ChannelProfileScreen(
+                state = channelProfileState,
+                subscribedChannels = subscribedChannels,
+                onBack = onCloseChannel,
+                onRetryOpen = onOpenChannel,
+                onLoadPopular = onLoadPopularVideos,
+                onToggleSubscribe = onToggleSubscribeChannel,
+                onToggleAutoDownload = onToggleChannelAutoDownload,
+                onPlayOnline = onPlayOnline,
+                onPickToDownload = onPickToDownload,
+                onCopyToUrlField = onCopyToUrlField,
+                modifier = Modifier.weight(1f),
+            )
+            return
+        }
+
+        LaunchedEffect(searchInteractionSource) {
+            searchInteractionSource.interactions.collect { interaction ->
+                if (interaction is PressInteraction.Release && hasHistory) {
+                    isHistoryOpen = true
+                }
             }
         }
-    }
 
-    val matchingHistory = remember(recentQueries, query) {
-        val q = query.trim()
-        if (q.isBlank()) recentQueries
-        else {
-            val filtered = recentQueries.filter { it.contains(q, ignoreCase = true) }
-            filtered.ifEmpty { recentQueries }
+        val matchingHistory = remember(recentQueries, query) {
+            val q = query.trim()
+            if (q.isBlank()) recentQueries
+            else {
+                val filtered = recentQueries.filter { it.contains(q, ignoreCase = true) }
+                filtered.ifEmpty { recentQueries }
+            }
         }
-    }
 
-    fun dismissSearchChrome() {
-        isHistoryOpen = false
-        focusManager.clearFocus(force = true)
-        keyboard?.hide()
-    }
-
-    fun submitSearch(targetQuery: String = query, targetSource: SearchSource = source) {
-        val cleaned = targetQuery.trim()
-        if (cleaned.isNotBlank()) {
-            query = cleaned
-            dismissSearchChrome()
-            onSearch(cleaned, targetSource)
+        fun dismissSearchChrome() {
+            isHistoryOpen = false
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
         }
-    }
 
-    Column(modifier = modifier.fillMaxSize()) {
+        fun submitSearch(targetQuery: String = query, targetSource: SearchSource = source) {
+            val cleaned = targetQuery.trim()
+            if (cleaned.isNotBlank()) {
+                query = cleaned
+                dismissSearchChrome()
+                onSearch(cleaned, targetSource)
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -313,54 +340,61 @@ fun SearchTabScreen(
             }
 
             // Source selector + Search button
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
-                LazyRow(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    items(SearchSource.entries, key = { it.name }) { item ->
-                        FilterChip(
-                            selected = source == item,
-                            onClick = {
-                                source = item
-                                if (query.isNotBlank()) {
-                                    submitSearch(query, item)
-                                }
-                            },
-                            shape = MaterialTheme.shapes.small,
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = when (item) {
-                                        SearchSource.YOUTUBE -> Icons.Default.PlayArrow
-                                        SearchSource.YOUTUBE_MUSIC -> Icons.Default.MusicNote
-                                        SearchSource.AUTHORS -> Icons.Default.Person
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            label = {
-                                Text(
-                                    text = item.label,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            },
-                        )
-                    }
+                SearchSource.entries.forEach { item ->
+                    FilterChip(
+                        selected = source == item,
+                        onClick = {
+                            source = item
+                            if (item == SearchSource.SUBSCRIPTIONS) {
+                                dismissSearchChrome()
+                                onLoadSubscriptionsFeed()
+                            } else if (query.isNotBlank()) {
+                                submitSearch(query, item)
+                            }
+                        },
+                        shape = MaterialTheme.shapes.small,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = when (item) {
+                                    SearchSource.YOUTUBE -> Icons.Default.PlayArrow
+                                    SearchSource.YOUTUBE_MUSIC -> Icons.Default.MusicNote
+                                    SearchSource.AUTHORS -> Icons.Default.Person
+                                    SearchSource.SUBSCRIPTIONS -> Icons.Default.Bookmarks
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = item.label,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        },
+                    )
                 }
                 Button(
-                    onClick = { submitSearch() },
-                    enabled = query.isNotBlank() && searchState !is SearchUiState.Loading,
+                    onClick = {
+                        if (source == SearchSource.SUBSCRIPTIONS) {
+                            dismissSearchChrome()
+                            onLoadSubscriptionsFeed()
+                        } else {
+                            submitSearch()
+                        }
+                    },
+                    enabled = (source == SearchSource.SUBSCRIPTIONS || query.isNotBlank()) &&
+                        searchState !is SearchUiState.Loading,
                     shape = MaterialTheme.shapes.small,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                 ) {
-                    Text("Найти")
+                    Text(if (source == SearchSource.SUBSCRIPTIONS) "Обновить" else "Найти")
                 }
             }
 
@@ -444,7 +478,7 @@ fun SearchTabScreen(
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
                             Icons.Default.Search,
@@ -458,10 +492,39 @@ fun SearchTabScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            "Найдите видео, трек или автора с шапкой профиля и вкладками «Новое» и «Популярное».",
+                            "Найдите видео или автора, нажмите на превью для просмотра онлайн или подпишитесь на канал.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (subscribedChannels.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Мои подписки",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                            ) {
+                                items(subscribedChannels, key = { it.channelId }) { sub ->
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { onOpenChannel(sub.toSearchEntry()) },
+                                        shape = MaterialTheme.shapes.small,
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Default.Person,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        },
+                                        label = { Text(sub.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -477,10 +540,10 @@ fun SearchTabScreen(
                     ) {
                         CircularProgressIndicator()
                         Text(
-                            text = if (searchState.source == SearchSource.AUTHORS) {
-                                "Ищем авторов «${searchState.query}»..."
-                            } else {
-                                "Ищем «${searchState.query}» в ${searchState.source.label}..."
+                            text = when (searchState.source) {
+                                SearchSource.AUTHORS -> "Ищем авторов «${searchState.query}»..."
+                                SearchSource.SUBSCRIPTIONS -> "Обновляем ленту подписок..."
+                                else -> "Ищем «${searchState.query}» в ${searchState.source.label}..."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -521,43 +584,156 @@ fun SearchTabScreen(
                         dismissSearchChrome()
                     }
                 }
-                val visibleChannels = remember(searchState.source, searchState.channels) {
-                    if (searchState.source == SearchSource.AUTHORS) {
-                        searchState.channels
-                    } else {
-                        searchState.channels.take(1)
-                    }
+                val subscribedIds = remember(subscribedChannels) {
+                    subscribedChannels.map { it.channelId }.toSet()
                 }
-                LazyColumn(
-                    state = resultsListState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(
-                        items = visibleChannels,
-                        key = { "channel_${it.channelId}" },
-                    ) { channel ->
-                        AuthorProfileHeaderCard(
-                            channel = channel,
-                            onClick = {
-                                dismissSearchChrome()
-                                onOpenChannel(channel)
-                            },
-                        )
+                if (searchState.source == SearchSource.SUBSCRIPTIONS && subscribedChannels.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(28.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Bookmarks,
+                                contentDescription = null,
+                                modifier = Modifier.size(44.dp),
+                                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f),
+                            )
+                            Text(
+                                "Подписок пока нет",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "Найдите автора в вкладке «Авторы» или через YouTube и нажмите «Подписаться».",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Button(
+                                onClick = { source = SearchSource.AUTHORS },
+                                shape = MaterialTheme.shapes.small,
+                            ) {
+                                Text("Найти авторов")
+                            }
+                        }
                     }
-                    items(searchState.results, key = { "${it.id}_${it.url}" }) { entry ->
-                        SearchResultCard(
-                            entry = entry,
-                            onDownload = {
-                                dismissSearchChrome()
-                                onPickToDownload(entry)
-                            },
-                            onSendToUrl = {
-                                dismissSearchChrome()
-                                onCopyToUrlField(entry)
-                            },
-                        )
+                } else {
+                    val visibleChannels = remember(searchState.source, searchState.channels) {
+                        when (searchState.source) {
+                            SearchSource.AUTHORS -> searchState.channels
+                            SearchSource.SUBSCRIPTIONS -> emptyList()
+                            else -> searchState.channels.take(1)
+                        }
+                    }
+                    LazyColumn(
+                        state = resultsListState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (searchState.source == SearchSource.SUBSCRIPTIONS) {
+                            item(key = "subs_strip") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    LazyRow(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(searchState.channels, key = { "sub_${it.channelId}" }) { ch ->
+                                            FilterChip(
+                                                selected = false,
+                                                onClick = { onOpenChannel(ch) },
+                                                shape = MaterialTheme.shapes.small,
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Default.Person,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                },
+                                                label = {
+                                                    Text(
+                                                        ch.title,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    }
+                                    FilledTonalIconButton(
+                                        onClick = onCheckSubscriptionsNow,
+                                        enabled = !isCheckingSubscriptions,
+                                        shape = MaterialTheme.shapes.small,
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        if (isCheckingSubscriptions) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                        } else {
+                                            Icon(
+                                                Icons.Default.Refresh,
+                                                contentDescription = "Проверить новинки",
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        items(
+                            items = visibleChannels,
+                            key = { "channel_${it.channelId}" },
+                        ) { channel ->
+                            AuthorProfileHeaderCard(
+                                channel = channel,
+                                isSubscribed = channel.channelId in subscribedIds,
+                                onToggleSubscribe = {
+                                    onToggleSubscribeChannel(
+                                        SubscribedChannel(
+                                            channelId = channel.channelId,
+                                            title = channel.title,
+                                            handle = channel.handle,
+                                            subscriberCountText = channel.subscriberCountText,
+                                            avatarUrl = channel.avatarUrl,
+                                            bannerUrl = channel.bannerUrl,
+                                            isVerified = channel.isVerified,
+                                        )
+                                    )
+                                },
+                                onClick = {
+                                    dismissSearchChrome()
+                                    onOpenChannel(channel)
+                                },
+                            )
+                        }
+                        items(searchState.results, key = { "${it.id}_${it.url}" }) { entry ->
+                            SearchResultCard(
+                                entry = entry,
+                                onPlayOnline = {
+                                    dismissSearchChrome()
+                                    onPlayOnline(entry)
+                                },
+                                onDownload = {
+                                    dismissSearchChrome()
+                                    onPickToDownload(entry)
+                                },
+                                onSendToUrl = {
+                                    dismissSearchChrome()
+                                    onCopyToUrlField(entry)
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -785,6 +961,7 @@ internal fun SearchResultCard(
     entry: SearchResultEntry,
     onDownload: () -> Unit,
     onSendToUrl: () -> Unit,
+    onPlayOnline: (() -> Unit)? = null,
     showArtist: Boolean = true,
 ) {
     Card(
@@ -806,7 +983,8 @@ internal fun SearchResultCard(
                     .width(if (entry.isMusic) 64.dp else 112.dp)
                     .height(64.dp)
                     .clip(MaterialTheme.shapes.small)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .clickable(enabled = onPlayOnline != null) { onPlayOnline?.invoke() },
                 contentAlignment = Alignment.Center,
             ) {
                 if (!entry.thumbnailUrl.isNullOrBlank()) {
@@ -822,6 +1000,23 @@ internal fun SearchResultCard(
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                     )
+                }
+
+                if (onPlayOnline != null) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.54f),
+                        shape = CircleShape,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Default.PlayArrow,
+                                contentDescription = "Смотреть / слушать онлайн",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
                 }
 
                 if (entry.durationSeconds > 0 || entry.publishedAgo == "В эфире") {
@@ -901,6 +1096,68 @@ internal fun SearchResultCard(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp),
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamResolveBanner(
+    streamResolveState: StreamResolveState,
+    onDismiss: () -> Unit,
+) {
+    when (streamResolveState) {
+        StreamResolveState.Idle -> Unit
+        is StreamResolveState.Loading -> {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Подключаем онлайн-поток: ${streamResolveState.entry.title}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Отмена", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+        is StreamResolveState.Error -> {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = streamResolveState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onDismiss) {
+                        Text("Закрыть")
+                    }
                 }
             }
         }

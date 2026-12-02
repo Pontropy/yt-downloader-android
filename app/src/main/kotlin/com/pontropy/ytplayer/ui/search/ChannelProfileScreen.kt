@@ -21,14 +21,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Whatshot
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -56,11 +64,14 @@ import com.pontropy.ytplayer.data.ChannelProfileUiState
 import com.pontropy.ytplayer.data.ChannelSearchEntry
 import com.pontropy.ytplayer.data.ChannelVideoSort
 import com.pontropy.ytplayer.data.SearchResultEntry
+import com.pontropy.ytplayer.data.SubscribedChannel
 
 @Composable
 internal fun AuthorProfileHeaderCard(
     channel: ChannelSearchEntry,
     onClick: () -> Unit,
+    isSubscribed: Boolean = false,
+    onToggleSubscribe: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Card(
@@ -74,7 +85,7 @@ internal fun AuthorProfileHeaderCard(
             ChannelBannerStrip(
                 bannerUrl = channel.bannerUrl,
                 height = 76.dp,
-                badgeText = "Профиль автора",
+                badgeText = if (isSubscribed) "В подписках ✓" else "Профиль автора",
             )
 
             Row(
@@ -140,6 +151,23 @@ internal fun AuthorProfileHeaderCard(
                     }
                 }
 
+                if (onToggleSubscribe != null) {
+                    IconButton(
+                        onClick = onToggleSubscribe,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isSubscribed) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                            contentDescription = if (isSubscribed) "Отписаться" else "Подписаться",
+                            tint = if (isSubscribed) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+
                 Icon(
                     Icons.AutoMirrored.Filled.KeyboardArrowRight,
                     contentDescription = "Открыть канал",
@@ -153,9 +181,13 @@ internal fun AuthorProfileHeaderCard(
 @Composable
 internal fun ChannelProfileScreen(
     state: ChannelProfileUiState,
+    subscribedChannels: List<SubscribedChannel>,
     onBack: () -> Unit,
     onRetryOpen: (ChannelSearchEntry) -> Unit,
     onLoadPopular: () -> Unit,
+    onToggleSubscribe: (SubscribedChannel) -> Unit,
+    onToggleAutoDownload: (String, Boolean) -> Unit,
+    onPlayOnline: (SearchResultEntry) -> Unit,
     onPickToDownload: (SearchResultEntry) -> Unit,
     onCopyToUrlField: (SearchResultEntry) -> Unit,
     modifier: Modifier = Modifier,
@@ -165,6 +197,7 @@ internal fun ChannelProfileScreen(
     when (state) {
         ChannelProfileUiState.Closed -> Unit
         is ChannelProfileUiState.Loading -> {
+            val subEntry = subscribedChannels.firstOrNull { it.channelId == state.preview.channelId }
             Column(
                 modifier = modifier
                     .fillMaxSize()
@@ -180,6 +213,24 @@ internal fun ChannelProfileScreen(
                     avatarUrl = state.preview.avatarUrl,
                     bannerUrl = state.preview.bannerUrl,
                     isVerified = state.preview.isVerified,
+                    isSubscribed = subEntry != null,
+                    isAutoDownload = subEntry?.autoDownloadNew == true,
+                    onToggleSubscribe = {
+                        onToggleSubscribe(
+                            SubscribedChannel(
+                                channelId = state.preview.channelId,
+                                title = state.preview.title,
+                                handle = state.preview.handle,
+                                subscriberCountText = state.preview.subscriberCountText,
+                                avatarUrl = state.preview.avatarUrl,
+                                bannerUrl = state.preview.bannerUrl,
+                                isVerified = state.preview.isVerified,
+                            )
+                        )
+                    },
+                    onToggleAutoDownload = { enabled ->
+                        onToggleAutoDownload(state.preview.channelId, enabled)
+                    },
                 )
                 Box(
                     modifier = Modifier
@@ -203,6 +254,7 @@ internal fun ChannelProfileScreen(
         }
 
         is ChannelProfileUiState.Error -> {
+            val subEntry = subscribedChannels.firstOrNull { it.channelId == state.preview.channelId }
             Column(
                 modifier = modifier
                     .fillMaxSize()
@@ -218,6 +270,24 @@ internal fun ChannelProfileScreen(
                     avatarUrl = state.preview.avatarUrl,
                     bannerUrl = state.preview.bannerUrl,
                     isVerified = state.preview.isVerified,
+                    isSubscribed = subEntry != null,
+                    isAutoDownload = subEntry?.autoDownloadNew == true,
+                    onToggleSubscribe = {
+                        onToggleSubscribe(
+                            SubscribedChannel(
+                                channelId = state.preview.channelId,
+                                title = state.preview.title,
+                                handle = state.preview.handle,
+                                subscriberCountText = state.preview.subscriberCountText,
+                                avatarUrl = state.preview.avatarUrl,
+                                bannerUrl = state.preview.bannerUrl,
+                                isVerified = state.preview.isVerified,
+                            )
+                        )
+                    },
+                    onToggleAutoDownload = { enabled ->
+                        onToggleAutoDownload(state.preview.channelId, enabled)
+                    },
                 )
                 Box(
                     modifier = Modifier
@@ -246,9 +316,30 @@ internal fun ChannelProfileScreen(
         }
 
         is ChannelProfileUiState.Loaded -> {
+            val subEntry = subscribedChannels.firstOrNull { it.channelId == state.profile.channelId }
             LoadedChannelProfileContent(
                 profile = state.profile,
+                isSubscribed = subEntry != null,
+                isAutoDownload = subEntry?.autoDownloadNew == true,
                 onLoadPopular = onLoadPopular,
+                onToggleSubscribe = {
+                    onToggleSubscribe(
+                        SubscribedChannel(
+                            channelId = state.profile.channelId,
+                            title = state.profile.title,
+                            handle = state.profile.handle,
+                            subscriberCountText = state.profile.subscriberCountText,
+                            avatarUrl = state.profile.avatarUrl,
+                            bannerUrl = state.profile.bannerUrl,
+                            isVerified = state.profile.isVerified,
+                            lastSeenVideoId = state.profile.latestVideos.firstOrNull()?.id,
+                        )
+                    )
+                },
+                onToggleAutoDownload = { enabled ->
+                    onToggleAutoDownload(state.profile.channelId, enabled)
+                },
+                onPlayOnline = onPlayOnline,
                 onPickToDownload = onPickToDownload,
                 onCopyToUrlField = onCopyToUrlField,
                 modifier = modifier,
@@ -260,7 +351,12 @@ internal fun ChannelProfileScreen(
 @Composable
 private fun LoadedChannelProfileContent(
     profile: ChannelProfile,
+    isSubscribed: Boolean,
+    isAutoDownload: Boolean,
     onLoadPopular: () -> Unit,
+    onToggleSubscribe: () -> Unit,
+    onToggleAutoDownload: (Boolean) -> Unit,
+    onPlayOnline: (SearchResultEntry) -> Unit,
     onPickToDownload: (SearchResultEntry) -> Unit,
     onCopyToUrlField: (SearchResultEntry) -> Unit,
     modifier: Modifier = Modifier,
@@ -292,6 +388,10 @@ private fun LoadedChannelProfileContent(
                 avatarUrl = profile.avatarUrl,
                 bannerUrl = profile.bannerUrl,
                 isVerified = profile.isVerified,
+                isSubscribed = isSubscribed,
+                isAutoDownload = isAutoDownload,
+                onToggleSubscribe = onToggleSubscribe,
+                onToggleAutoDownload = onToggleAutoDownload,
             )
         }
 
@@ -324,6 +424,7 @@ private fun LoadedChannelProfileContent(
                         SearchResultCard(
                             entry = entry,
                             showArtist = false,
+                            onPlayOnline = { onPlayOnline(entry) },
                             onDownload = { onPickToDownload(entry) },
                             onSendToUrl = { onCopyToUrlField(entry) },
                         )
@@ -394,6 +495,7 @@ private fun LoadedChannelProfileContent(
                             SearchResultCard(
                                 entry = entry,
                                 showArtist = false,
+                                onPlayOnline = { onPlayOnline(entry) },
                                 onDownload = { onPickToDownload(entry) },
                                 onSendToUrl = { onCopyToUrlField(entry) },
                             )
@@ -415,6 +517,10 @@ private fun ChannelFullHeaderCard(
     avatarUrl: String?,
     bannerUrl: String?,
     isVerified: Boolean,
+    isSubscribed: Boolean,
+    isAutoDownload: Boolean,
+    onToggleSubscribe: () -> Unit,
+    onToggleAutoDownload: (Boolean) -> Unit,
 ) {
     var expandDescription by remember { mutableStateOf(false) }
 
@@ -507,6 +613,55 @@ private fun ChannelFullHeaderCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.clickable { expandDescription = !expandDescription },
                     )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (isSubscribed) {
+                        OutlinedButton(
+                            onClick = onToggleSubscribe,
+                            shape = MaterialTheme.shapes.small,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Вы подписаны")
+                        }
+                        FilterChip(
+                            selected = isAutoDownload,
+                            onClick = { onToggleAutoDownload(!isAutoDownload) },
+                            shape = MaterialTheme.shapes.small,
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = { Text("Автоскачивание") },
+                        )
+                    } else {
+                        Button(
+                            onClick = onToggleSubscribe,
+                            shape = MaterialTheme.shapes.small,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.NotificationsActive,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Подписаться")
+                        }
+                    }
                 }
             }
         }

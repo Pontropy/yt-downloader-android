@@ -8,6 +8,7 @@ import com.pontropy.ytplayer.data.AppUpdateUiState
 import com.pontropy.ytplayer.data.DownloadController
 import com.pontropy.ytplayer.data.MediaLibraryRepository
 import com.pontropy.ytplayer.data.ReleaseUpdateInfo
+import com.pontropy.ytplayer.data.SubscriptionSyncScheduler
 import com.pontropy.ytplayer.player.PlayerController
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -17,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -62,6 +64,21 @@ class YTPlayerApplication : Application() {
 
         appScope.launch(Dispatchers.IO) {
             initializeEngines()
+        }
+
+        appScope.launch(Dispatchers.Default) {
+            settingsRepository.settingsFlow
+                .distinctUntilChangedBy { s ->
+                    listOf(
+                        s.autoCheckSubscriptions,
+                        s.autoCheckIntervalHours,
+                        s.autoCheckWifiOnly,
+                        s.subscribedChannels.isNotEmpty(),
+                    )
+                }
+                .collect { s ->
+                    runCatching { SubscriptionSyncScheduler.syncSchedule(this@YTPlayerApplication, s) }
+                }
         }
     }
 

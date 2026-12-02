@@ -159,6 +159,8 @@ class MainActivity : ComponentActivity() {
             val playlistState by app.downloadController.playlistState.collectAsStateWithLifecycle()
             val searchState by app.downloadController.searchState.collectAsStateWithLifecycle()
             val channelProfileState by app.downloadController.channelProfileState.collectAsStateWithLifecycle()
+            val streamResolveState by app.downloadController.streamResolveState.collectAsStateWithLifecycle()
+            val isCheckingSubscriptions by app.downloadController.isCheckingSubscriptions.collectAsStateWithLifecycle()
             val progressState by app.downloadController.progress.collectAsStateWithLifecycle()
             val queue by app.downloadController.queue.collectAsStateWithLifecycle()
             val libraryEntries by app.libraryRepository.entries.collectAsStateWithLifecycle()
@@ -250,17 +252,19 @@ class MainActivity : ComponentActivity() {
                             },
                             bottomBar = {
                                 Column {
-                                    MiniPlayerBar(
-                                        state = playerState,
-                                        positionMsFlow = app.playerController.positionMsFlow,
-                                        onExpand = { isFullPlayerOpen = true },
-                                        onTogglePlayPause = { app.playerController.togglePlayPause() },
-                                        onNext = { app.playerController.skipNext() },
-                                        onClose = {
-                                            isFullPlayerOpen = false
-                                            app.playerController.stopAndClear()
-                                        },
-                                    )
+                                    if (!isFullPlayerOpen) {
+                                        MiniPlayerBar(
+                                            state = playerState,
+                                            positionMsFlow = app.playerController.positionMsFlow,
+                                            onExpand = { isFullPlayerOpen = true },
+                                            onTogglePlayPause = { app.playerController.togglePlayPause() },
+                                            onNext = { app.playerController.skipNext() },
+                                            onClose = {
+                                                isFullPlayerOpen = false
+                                                app.playerController.stopAndClear()
+                                            },
+                                        )
+                                    }
                                     NavigationBar {
                                         AppTab.entries.forEach { tab ->
                                             NavigationBarItem(
@@ -320,8 +324,11 @@ class MainActivity : ComponentActivity() {
                                     SearchTabScreen(
                                         searchState = searchState,
                                         channelProfileState = channelProfileState,
+                                        streamResolveState = streamResolveState,
                                         recentQueries = settings.recentSearchQueries,
                                         customPresets = settings.customSearchPresets,
+                                        subscribedChannels = settings.subscribedChannels,
+                                        isCheckingSubscriptions = isCheckingSubscriptions,
                                         onSearch = { q, src ->
                                             val cleaned = q.trim()
                                             if (cleaned.isNotBlank()) {
@@ -329,6 +336,27 @@ class MainActivity : ComponentActivity() {
                                             }
                                             app.downloadController.searchCatalog(cleaned, src) {
                                                 app.ensureEngineReady()
+                                            }
+                                        },
+                                        onLoadSubscriptionsFeed = {
+                                            app.downloadController.loadSubscriptionsFeed()
+                                        },
+                                        onCheckSubscriptionsNow = {
+                                            scope.launch {
+                                                val res = app.downloadController.checkSubscriptionsNow()
+                                                val msg = res.fold(
+                                                    onSuccess = { sum ->
+                                                        if (sum.newVideosCount > 0) {
+                                                            "Найдено новых видео: ${sum.newVideosCount} (${sum.channelNames.joinToString()})"
+                                                        } else {
+                                                            "Проверено каналов: ${sum.checkedChannels}. Новых видео пока нет"
+                                                        }
+                                                    },
+                                                    onFailure = { err ->
+                                                        "Ошибка проверки подписок: ${err.message ?: "неизвестно"}"
+                                                    },
+                                                )
+                                                snackbarHostState.showSnackbar(msg)
                                             }
                                         },
                                         onOpenChannel = { channel ->
@@ -339,6 +367,35 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onLoadPopularVideos = {
                                             app.downloadController.loadChannelPopular()
+                                        },
+                                        onToggleSubscribeChannel = { sub ->
+                                            scope.launch {
+                                                val added = app.settingsRepository.toggleChannelSubscription(sub)
+                                                snackbarHostState.showSnackbar(
+                                                    if (added) {
+                                                        "Вы подписались на ${sub.title}"
+                                                    } else {
+                                                        "Подписка на ${sub.title} отменена"
+                                                    },
+                                                )
+                                            }
+                                        },
+                                        onToggleChannelAutoDownload = { channelId, enabled ->
+                                            scope.launch {
+                                                app.settingsRepository.setChannelAutoDownload(channelId, enabled)
+                                            }
+                                        },
+                                        onPlayOnline = { item ->
+                                            app.downloadController.resolveAndPlayOnline(
+                                                entry = item,
+                                                ensureReady = { app.ensureEngineReady() },
+                                            ) { remoteMedia ->
+                                                app.playerController.playRemoteStream(remoteMedia)
+                                                isFullPlayerOpen = true
+                                            }
+                                        },
+                                        onDismissStreamResolve = {
+                                            app.downloadController.clearStreamResolveState()
                                         },
                                         onRemoveRecentQuery = { old ->
                                             scope.launch { app.settingsRepository.removeRecentSearch(old) }
@@ -420,6 +477,7 @@ class MainActivity : ComponentActivity() {
                                         appVersion = BuildConfig.VERSION_NAME,
                                         isDemoBuild = BuildConfig.IS_DEMO,
                                         updateState = updateState,
+                                        isCheckingSubscriptions = isCheckingSubscriptions,
                                         onCheckAppUpdate = { app.checkForAppUpdates() },
                                         onDownloadAppUpdate = { rel ->
                                             app.downloadAppUpdate(rel) { apkFile ->
@@ -444,6 +502,24 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onSubtitlesToggle = { enabled ->
                                             scope.launch { app.settingsRepository.setDownloadSubtitles(enabled) }
+                                        },
+                                        onSponsorBlockToggle = { enabled ->
+                                            scope.launch { app.settingsRepository.setSponsorBlockEnabled(enabled) }
+                                        },
+                                        onAutoCheckSubsToggle = { enabled ->
+                                            scope.launch { app.settingsRepository.setAutoCheckSubscriptions(enabled) }
+                                        },
+                                        onAutoCheckIntervalSelected = { hours ->
+                                            scope.launch { app.settingsRepository.setAutoCheckIntervalHours(hours) }
+                                        },
+                                        onAutoCheckWifiToggle = { wifiOnly ->
+                                            scope.launch { app.settingsRepository.setAutoCheckWifiOnly(wifiOnly) }
+                                        },
+                                        onAutoDownloadSubsToggle = { autoDl ->
+                                            scope.launch { app.settingsRepository.setAutoDownloadSubscriptions(autoDl) }
+                                        },
+                                        onCheckSubscriptionsNow = {
+                                            app.downloadController.checkSubscriptionsNow()
                                         },
                                         onPickVideoFolder = { pickVideoTreeLauncher.launch(null) },
                                         onResetVideoFolder = {
@@ -508,6 +584,15 @@ class MainActivity : ComponentActivity() {
                             isInPictureInPicture = isInPipState,
                             onEnterPip = { enterVideoPipMode() },
                             onCollapse = { isFullPlayerOpen = false },
+                            onDownloadRemoteStream = { media ->
+                                val sourceUrl = media.sourceUrl.trim()
+                                if (sourceUrl.isNotBlank()) {
+                                    isFullPlayerOpen = false
+                                    app.downloadController.clearPlaylistState()
+                                    app.downloadController.fetchPreview(sourceUrl) { app.ensureEngineReady() }
+                                    pickerUrls = listOf(sourceUrl)
+                                }
+                            },
                         )
                     }
                 }

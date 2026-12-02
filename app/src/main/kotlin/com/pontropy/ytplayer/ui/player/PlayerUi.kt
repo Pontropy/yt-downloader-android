@@ -1,11 +1,20 @@
 package com.pontropy.ytplayer.ui.player
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
+import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,9 +39,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -78,25 +90,35 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
+import com.pontropy.ytplayer.data.MediaEntry
 import com.pontropy.ytplayer.data.SubtitleCue
 import com.pontropy.ytplayer.data.SubtitleParser
 import com.pontropy.ytplayer.player.EqPresetMode
 import com.pontropy.ytplayer.player.PlayerController
 import com.pontropy.ytplayer.player.PlayerUiState
 import com.pontropy.ytplayer.ui.formatDurationMillis
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun MiniPlayerBar(
@@ -205,6 +227,7 @@ fun FullPlayerOverlay(
     isInPictureInPicture: Boolean,
     onEnterPip: () -> Unit,
     onCollapse: () -> Unit,
+    onDownloadRemoteStream: ((MediaEntry) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val entry = state.currentEntry ?: return
@@ -216,21 +239,71 @@ fun FullPlayerOverlay(
     var showAudioTracksDialog by remember { mutableStateOf(false) }
     var showSyncedLyrics by remember { mutableStateOf(false) }
 
+    DisposableEffect(activity) {
+        onDispose {
+            val win = activity?.window ?: return@onDispose
+            val attrs = win.attributes
+            if (attrs.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                win.attributes = attrs
+            }
+        }
+    }
+
     LaunchedEffect(entry.id) {
         showSyncedLyrics = false
     }
 
-    DisposableEffect(isFullscreenLandscape, isInPictureInPicture) {
-        if (activity != null && !isInPictureInPicture) {
-            activity.requestedOrientation = if (isFullscreenLandscape) {
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            } else {
-                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    var hadEnteredFullscreen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isFullscreenLandscape, isInPictureInPicture) {
+        val act = activity ?: return@LaunchedEffect
+        val win = act.window
+        if (isInPictureInPicture) {
+            win?.let {
+                WindowCompat.getInsetsController(it, it.decorView).show(WindowInsetsCompat.Type.systemBars())
+            }
+            return@LaunchedEffect
+        }
+        if (isFullscreenLandscape) {
+            hadEnteredFullscreen = true
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            win?.let {
+                WindowCompat.getInsetsController(it, it.decorView).apply {
+                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        } else if (hadEnteredFullscreen) {
+            hadEnteredFullscreen = false
+            win?.let {
+                WindowCompat.getInsetsController(it, it.decorView).show(WindowInsetsCompat.Type.systemBars())
+            }
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            delay(450L)
+            if (act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
+    }
+
+    DisposableEffect(activity) {
         onDispose {
-            if (activity != null && isFullscreenLandscape) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            val act = activity ?: return@onDispose
+            val win = act.window
+            win?.let {
+                WindowCompat.getInsetsController(it, it.decorView).show(WindowInsetsCompat.Type.systemBars())
+            }
+            if (isFullscreenLandscape || act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                win?.decorView?.postDelayed(
+                    {
+                        if (act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+                            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    },
+                    450L,
+                )
             }
         }
     }
@@ -268,24 +341,37 @@ fun FullPlayerOverlay(
         },
     ) {
         if (!entry.isAudioOnly && isFullscreenLandscape) {
+            var showControls by remember { mutableStateOf(true) }
+            LaunchedEffect(showControls, state.isPlaying) {
+                if (showControls && state.isPlaying) {
+                    delay(3_500L)
+                    showControls = false
+                }
+            }
             Box(modifier = Modifier.fillMaxSize()) {
                 VideoPlayerSurface(
                     player = playerInstance,
-                    useController = true,
+                    useController = false,
                     modifier = Modifier.fillMaxSize(),
                 )
-                IconButton(
-                    onClick = { isFullscreenLandscape = false },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .statusBarsPadding()
-                        .padding(12.dp)
-                        .background(Color.Black.copy(alpha = 0.5f), CircleShape),
+                VideoGestureOverlay(
+                    onSingleTap = { showControls = !showControls },
+                    onSeekDelta = { delta -> controller.seekBy(delta) },
+                    onTogglePlayPause = { controller.togglePlayPause() },
+                    modifier = Modifier.fillMaxSize(),
+                )
+                AnimatedVisibility(
+                    visible = showControls,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.fillMaxSize(),
                 ) {
-                    Icon(
-                        Icons.Default.FullscreenExit,
-                        contentDescription = "Выйти из полноэкранного режима",
-                        tint = Color.White,
+                    FullscreenControlsOverlay(
+                        entry = entry,
+                        state = state,
+                        positionMsFlow = positionMsFlow,
+                        controller = controller,
+                        onExitFullscreen = { isFullscreenLandscape = false },
                     )
                 }
             }
@@ -324,6 +410,18 @@ fun FullPlayerOverlay(
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (entry.isRemoteStream && onDownloadRemoteStream != null) {
+                        IconButton(
+                            onClick = { onDownloadRemoteStream(entry) },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = "Скачать видео или аудио",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                     if (state.audioTracks.size > 1) {
                         IconButton(
                             onClick = { showAudioTracksDialog = true },
@@ -434,7 +532,12 @@ fun FullPlayerOverlay(
                         VideoPlayerSurface(
                             player = playerInstance,
                             useController = false,
-                            onSurfaceTap = { controller.togglePlayPause() },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        VideoGestureOverlay(
+                            onSingleTap = { controller.togglePlayPause() },
+                            onSeekDelta = { delta -> controller.seekBy(delta) },
+                            onTogglePlayPause = { controller.togglePlayPause() },
                             modifier = Modifier.fillMaxSize(),
                         )
                         IconButton(
@@ -884,6 +987,298 @@ private fun VideoPlayerSurface(
         },
         modifier = modifier,
     )
+}
+
+@Composable
+private fun VideoGestureOverlay(
+    onSingleTap: () -> Unit,
+    onSeekDelta: (Long) -> Unit,
+    onTogglePlayPause: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var hudIcon by remember { mutableStateOf<ImageVector?>(null) }
+    var hudLabel by remember { mutableStateOf<String?>(null) }
+    var seekBadgeLeft by remember { mutableStateOf<String?>(null) }
+    var seekBadgeRight by remember { mutableStateOf<String?>(null) }
+    var hudSeq by remember { mutableStateOf(0) }
+
+    val latestSingleTap by rememberUpdatedState(onSingleTap)
+    val latestSeekDelta by rememberUpdatedState(onSeekDelta)
+    val latestTogglePlay by rememberUpdatedState(onTogglePlayPause)
+
+    LaunchedEffect(hudSeq) {
+        if (hudSeq > 0) {
+            delay(950L)
+            hudIcon = null
+            hudLabel = null
+            seekBadgeLeft = null
+            seekBadgeRight = null
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .onSizeChanged { boxSize = it }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { latestSingleTap() },
+                    onDoubleTap = { offset ->
+                        val width = boxSize.width.coerceAtLeast(1)
+                        val relX = offset.x / width
+                        when {
+                            relX < 0.42f -> {
+                                latestSeekDelta(-10_000L)
+                                seekBadgeLeft = "« 10 сек"
+                                seekBadgeRight = null
+                                hudIcon = Icons.Default.Replay10
+                                hudLabel = "-10 сек"
+                                hudSeq++
+                            }
+                            relX > 0.58f -> {
+                                latestSeekDelta(10_000L)
+                                seekBadgeRight = "10 сек »"
+                                seekBadgeLeft = null
+                                hudIcon = Icons.Default.Forward10
+                                hudLabel = "+10 сек"
+                                hudSeq++
+                            }
+                            else -> {
+                                latestTogglePlay()
+                            }
+                        }
+                    },
+                )
+            }
+            .pointerInput(Unit) {
+                var dragLeftSide = true
+                var startBrightness = 0.5f
+                var brightnessFraction = 0.5f
+                var volumeFraction = 0.5f
+
+                detectVerticalDragGestures(
+                    onDragStart = { start ->
+                        val width = boxSize.width.coerceAtLeast(1)
+                        dragLeftSide = start.x < width / 2f
+                        if (dragLeftSide) {
+                            val win = activity?.window
+                            val attr = win?.attributes?.screenBrightness ?: -1f
+                            startBrightness = if (attr in 0f..1f) {
+                                attr
+                            } else {
+                                runCatching {
+                                    Settings.System.getInt(
+                                        context.contentResolver,
+                                        Settings.System.SCREEN_BRIGHTNESS,
+                                    ) / 255f
+                                }.getOrDefault(0.5f)
+                            }
+                            brightnessFraction = startBrightness.coerceIn(0.05f, 1.0f)
+                        } else if (audioManager != null) {
+                            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            volumeFraction = (curVol.toFloat() / maxVol).coerceIn(0f, 1f)
+                        }
+                    },
+                    onVerticalDrag = { _, dragAmount ->
+                        val h = boxSize.height.coerceAtLeast(200).toFloat()
+                        val delta = (-dragAmount / h) * 1.35f
+                        if (dragLeftSide) {
+                            brightnessFraction = (brightnessFraction + delta).coerceIn(0.05f, 1.0f)
+                            activity?.window?.let { win ->
+                                val params = win.attributes
+                                params.screenBrightness = brightnessFraction
+                                win.attributes = params
+                            }
+                            hudIcon = Icons.Default.BrightnessHigh
+                            hudLabel = "Яркость ${(brightnessFraction * 100f).roundToInt()}%"
+                            hudSeq++
+                        } else if (audioManager != null) {
+                            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            volumeFraction = (volumeFraction + delta).coerceIn(0f, 1f)
+                            val targetVol = (volumeFraction * maxVol).roundToInt().coerceIn(0, maxVol)
+                            runCatching {
+                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                            }
+                            hudIcon = Icons.AutoMirrored.Filled.VolumeUp
+                            hudLabel = "Громкость ${(volumeFraction * 100f).roundToInt()}%"
+                            hudSeq++
+                        }
+                    },
+                )
+            },
+    ) {
+        if (seekBadgeLeft != null) {
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.6f),
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 24.dp),
+            ) {
+                Text(
+                    text = seekBadgeLeft.orEmpty(),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        if (seekBadgeRight != null) {
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.6f),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 24.dp),
+            ) {
+                Text(
+                    text = seekBadgeRight.orEmpty(),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        if (hudLabel != null && seekBadgeLeft == null && seekBadgeRight == null) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = Color.Black.copy(alpha = 0.7f),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    hudIcon?.let { icon ->
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Text(
+                        text = hudLabel.orEmpty(),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullscreenControlsOverlay(
+    entry: MediaEntry,
+    state: PlayerUiState,
+    positionMsFlow: StateFlow<Long>,
+    controller: PlayerController,
+    onExitFullscreen: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.34f))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = entry.title,
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { controller.cycleSpeed() }) {
+                Text(
+                    text = formatSpeedLabel(state.playbackSpeed),
+                    color = Color.White,
+                )
+            }
+            IconButton(
+                onClick = onExitFullscreen,
+                modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape),
+            ) {
+                Icon(
+                    Icons.Default.FullscreenExit,
+                    contentDescription = "Выйти из полноэкранного режима",
+                    tint = Color.White,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(
+                onClick = { controller.seekBy(-10_000L) },
+                modifier = Modifier
+                    .size(52.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+            ) {
+                Icon(Icons.Default.Replay10, contentDescription = "-10 сек", tint = Color.White)
+            }
+            IconButton(
+                onClick = { controller.togglePlayPause() },
+                modifier = Modifier
+                    .size(64.dp)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+            ) {
+                Icon(
+                    if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = "Старт/Пауза",
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(34.dp),
+                )
+            }
+            IconButton(
+                onClick = { controller.seekBy(10_000L) },
+                modifier = Modifier
+                    .size(52.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+            ) {
+                Icon(Icons.Default.Forward10, contentDescription = "+10 сек", tint = Color.White)
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter),
+        ) {
+            PlayerSeekSection(
+                positionMsFlow = positionMsFlow,
+                durationMs = state.durationMs,
+                onSeekTo = { controller.seekTo(it) },
+            )
+        }
+    }
 }
 
 private fun formatSpeedLabel(speed: Float): String {
