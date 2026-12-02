@@ -13,7 +13,7 @@
 
 <br/>
 
-[📥 **Download Latest APK**](https://github.com/Pontropy/yt-downloader-android/releases/latest) • [📄 **Releases**](https://github.com/Pontropy/yt-downloader-android/releases)
+[📥 **Download Latest APK**](https://github.com/Pontropy/yt-downloader-android/releases/latest) • [📄 **Releases**](https://github.com/Pontropy/yt-downloader-android/releases) • 🖥️ **Desktop Edition (`YT Downloader`)**: *Private Testing*
 
 <br/>
 
