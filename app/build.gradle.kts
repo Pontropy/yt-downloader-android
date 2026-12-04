@@ -23,9 +23,9 @@ android {
     applicationId = "com.pontropy.ytplayer"
     minSdk = 26
     targetSdk = 36
-    versionCode = 4
-    versionName = "0.3.0"
-    buildConfigField("String", "GITHUB_REPO", "\"Pontropy/yt-downloader-android\"")
+    versionCode = 5
+    versionName = "0.3.1"
+    buildConfigField("String", "GITHUB_REPO", "\"Pontropy/yt-downloader\"")
   }
 
   signingConfigs {

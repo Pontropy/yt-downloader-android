@@ -19,6 +19,9 @@
 
 </div>
 
+> [!IMPORTANT]
+> **Project Moved & Unified (`v0.4.0+` Android & `v1.0.0+` Windows Desktop):** Development has moved to the unified repository **[Pontropy/yt-downloader](https://github.com/Pontropy/yt-downloader)**. Release **`v0.3.1`** here is a migration bridge that updates OTA downloads to pull future releases directly from `Pontropy/yt-downloader`.
+
 ---
 
 ## ✨ Overview

@@ -88,6 +88,15 @@ object VersionComparator {
         return rem.preReleaseLabel > cur.preReleaseLabel
     }
 
+    fun extractAndroidVersion(tagName: String, releaseName: String, notes: String): String {
+        val re = Regex("""(?i)\bandroid\s+v?(\d+\.\d+\.\d+(?:-[0-9a-zA-Z.-]+)?)""")
+        for (src in listOf(releaseName, notes)) {
+            val ver = re.find(src)?.groupValues?.getOrNull(1)
+            if (!ver.isNullOrBlank()) return "v$ver"
+        }
+        return tagName
+    }
+
     fun parseGitHubReleaseJson(
         rawJson: String,
         currentVersion: String,
@@ -100,6 +109,7 @@ object VersionComparator {
         val releaseName = root["name"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { tagName }
         val notes = root["body"]?.jsonPrimitive?.content?.trim().orEmpty()
         val htmlUrl = root["html_url"]?.jsonPrimitive?.content?.trim().orEmpty()
+        val effectiveTag = extractAndroidVersion(tagName, releaseName, notes)
 
         val assets = runCatching { root["assets"]?.jsonArray }.getOrNull()
         val apkAsset = assets
@@ -114,14 +124,14 @@ object VersionComparator {
         val apkSize = apkAsset?.get("size")?.jsonPrimitive?.longOrNull ?: 0L
 
         return ReleaseUpdateInfo(
-            tagName = tagName,
+            tagName = effectiveTag,
             releaseName = releaseName,
             notes = notes,
             htmlUrl = htmlUrl,
             apkUrl = apkUrl,
             apkName = apkName,
             apkSizeBytes = apkSize,
-            isNewerThanCurrent = isRemoteNewer(currentVersion, tagName),
+            isNewerThanCurrent = isRemoteNewer(currentVersion, effectiveTag),
         )
     }
 
@@ -226,15 +236,34 @@ class AppUpdateManager(private val context: Context) {
             assetsConn.disconnect()
         }
 
+        val pageTitle = runCatching {
+            val tagConn = (URL("https://github.com/$repoSlug/releases/tag/$tagName").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "YT-Downloader-Android/$currentVersion")
+            }
+            try {
+                if (tagConn.responseCode in 200..299) {
+                    val pageHtml = tagConn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    Regex("""<title>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                        .find(pageHtml)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                } else ""
+            } finally {
+                tagConn.disconnect()
+            }
+        }.getOrDefault("")
+
+        val effectiveTag = VersionComparator.extractAndroidVersion(tagName, pageTitle, "")
         return ReleaseUpdateInfo(
-            tagName = tagName,
-            releaseName = "YT Downloader $tagName",
+            tagName = effectiveTag,
+            releaseName = pageTitle.ifBlank { "YT Downloader $effectiveTag" },
             notes = "",
             htmlUrl = "https://github.com/$repoSlug/releases/tag/$tagName",
             apkUrl = apkUrl,
             apkName = apkUrl?.substringAfterLast('/') ?: "YT-Downloader.apk",
             apkSizeBytes = 0L,
-            isNewerThanCurrent = VersionComparator.isRemoteNewer(currentVersion, tagName),
+            isNewerThanCurrent = VersionComparator.isRemoteNewer(currentVersion, effectiveTag),
         )
     }
 

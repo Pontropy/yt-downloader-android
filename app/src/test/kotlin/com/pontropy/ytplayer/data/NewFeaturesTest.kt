@@ -96,6 +96,14 @@ class NewFeaturesTest {
             "https://github.com/Pontropy/yt-downloader-android/releases/download/v0.1.0-beta/YT-Downloader.apk",
             VersionComparator.extractApkUrlFromAssetsHtml(html, "v0.1.0-beta"),
         )
+
+        val migrated = VersionComparator.extractAndroidVersion(
+            "v1.0.0",
+            "Release YT Downloader — Desktop v1.0.0 & Android v0.4.0 · Pontropy/yt-downloader",
+            "",
+        )
+        assertEquals("v0.4.0", migrated)
+        assertTrue(VersionComparator.isRemoteNewer("0.3.1", migrated))
     }
 
     @Test
